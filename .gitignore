@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# 앱에서 내보낸 백업 파일이 저장소에 올라가지 않도록 방지
+vocaquest-backup-*.json
+
+# 로컬 실행 스크립트 (로컬 테스트 서버용)
+run
+
+# 임시 리뷰 문서
+Problem.md

@@ -1,0 +1,651 @@
+import { importCsvBytes } from "../src/core/csvImporter.js";
+import { SpeechService } from "../src/core/speechService.js";
+import {
+  buildQuizQuestions,
+  canStartFirstQuiz,
+  evaluateCumulativeQuizOutcome,
+  evaluateFirstQuizOutcome,
+  pickCumulativeItems,
+} from "../src/core/stageEngine.js";
+import {
+  createDefaultSettings,
+  createStageRecord,
+  createVocabularyItem,
+} from "../src/models/types.js";
+import { VocaRepository, deleteIndexedDb } from "../src/storage/db.js";
+import { renderFlashcardView } from "../src/ui/flashcardView.js";
+import { renderQuizView } from "../src/ui/quizView.js";
+import { renderStageMapView } from "../src/ui/stageMapView.js";
+import { assertEqual, assertTrue } from "./assert.js";
+
+const UI_TEST_DB = "vocaquest_ui_flow_test_db";
+
+/**
+ * 테스트용 무음 SpeechService를 생성합니다.
+ * @returns {SpeechService} 무음 스텁 서비스
+ */
+function createSilentSpeechService() {
+  return new SpeechService({ synth: null, UtteranceCtor: null });
+}
+
+/**
+ * 비동기 클릭 핸들러와 마이크로태스크 큐가 모두 완료될 때까지 대기합니다.
+ * @returns {Promise<void>}
+ */
+function flushAsync() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * DOM에 실제 연결된 숨김 테스트 컨테이너를 생성합니다.
+ * @returns {HTMLDivElement} document.body에 부착된 테스트 컨테이너
+ */
+function createMountedTestHost() {
+  const host = document.createElement("div");
+  host.style.position = "fixed";
+  host.style.left = "-9999px";
+  host.style.top = "-9999px";
+  host.setAttribute("aria-hidden", "true");
+  document.body.appendChild(host);
+  return host;
+}
+
+/**
+ * Unit 6 메인 UI 및 양방향 E2E 스테이지 흐름 테스트를 러너에 등록합니다.
+ * @param {import("./assert.js").TestRunner} runner - 테스트 러너 인스턴스
+ * @returns {void}
+ */
+export function registerUiFlowTests(runner) {
+  if (typeof document === "undefined") {
+    return;
+  }
+
+  runner.test("stageMapView: 빈 상태 샘플 버튼 및 1차 퀴즈 잠금 사유 노출", () => {
+    const host = createMountedTestHost();
+    try {
+      const settings = createDefaultSettings({
+        requireFlashcardBeforeQuiz: true,
+      });
+
+      renderStageMapView(
+        host,
+        {
+          stages: [],
+          itemsById: new Map(),
+          progressMap: new Map(),
+          settings,
+        },
+        {
+          onLoadSampleCsv: async () => {},
+          onOpenFlashcard: () => {},
+          onStartFirstQuiz: () => {},
+          onStartCumulativeQuiz: () => {},
+          onShowBlockedReason: () => {},
+        }
+      );
+      assertTrue(
+        host.querySelector("#load-sample-csv-btn") !== null,
+        "빈 상태에서는 샘플 불러오기 버튼이 있어야 함"
+      );
+
+      const item = createVocabularyItem({
+        dayNumber: 1,
+        itemType: "word",
+        english: "brave",
+        korean: "용감한",
+      });
+      const stage1 = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: [item.id],
+        isUnlocked: true,
+      });
+
+      let blockedMessage = "";
+      renderStageMapView(
+        host,
+        {
+          stages: [stage1],
+          itemsById: new Map([[item.id, item]]),
+          progressMap: new Map(),
+          settings,
+        },
+        {
+          onLoadSampleCsv: async () => {},
+          onOpenFlashcard: () => {},
+          onStartFirstQuiz: () => {
+            throw new Error(
+              "플래시카드 미완료 상태에서 퀴즈가 시작되면 안 됨"
+            );
+          },
+          onStartCumulativeQuiz: () => {},
+          onShowBlockedReason: (reason) => {
+            blockedMessage = reason;
+          },
+        }
+      );
+
+      const lockedQuizBtn = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent.includes("1차 퀴즈 🔒")
+      );
+      assertTrue(
+        lockedQuizBtn !== undefined,
+        "잠긴 1차 퀴즈 버튼이 있어야 함"
+      );
+      lockedQuizBtn.click();
+      assertTrue(
+        blockedMessage.includes("플래시카드"),
+        "차단 사유가 콜백으로 전달되어야 함"
+      );
+    } finally {
+      host.remove();
+    }
+  });
+
+  runner.test("flashcardView: '몰라요' 순환 후 2장 모두 '외웠어요' 시 완료 및 리스너 정리", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "alpha",
+          korean: "알파",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "idiom",
+          english: "give up",
+          korean: "포기하다",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((i) => i.id),
+        isUnlocked: true,
+      });
+
+      let completed = false;
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items,
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+          decisionCooldownMs: 0,
+        },
+        {
+          onComplete: async () => {
+            completed = true;
+          },
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "alpha"
+      );
+
+      host.querySelector("#fc-unknown-btn").click();
+      assertEqual(completed, false);
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "give up"
+      );
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "Space" }));
+      assertTrue(
+        host.querySelector(".flashcard-card").classList.contains("flipped"),
+        "Space 키로 카드가 뒤집혀야 함"
+      );
+
+      host.querySelector("#fc-known-btn").click();
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "alpha"
+      );
+      host.querySelector("#fc-known-btn").click();
+
+      await flushAsync();
+      assertEqual(completed, true);
+      assertTrue(
+        host.querySelector("#fc-start-quiz-btn") !== null,
+        "완료 후 1차 퀴즈 시작 버튼이 표시되어야 함"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("flashcardView: 빠른 더블탭 쿨다운 및 키보드 repeat 무시로 2장 건너뛰기 방지", () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "one",
+          korean: "하나",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "two",
+          korean: "둘",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "three",
+          korean: "셋",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((i) => i.id),
+        isUnlocked: true,
+      });
+
+      let fakeNow = 1000;
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items,
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+          decisionCooldownMs: 220,
+          nowFn: () => fakeNow,
+        },
+        {
+          onComplete: async () => {},
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      // 첫 클릭 -> "one"에서 "two"로 이동
+      host.querySelector("#fc-known-btn").click();
+      assertEqual(host.querySelector(".flashcard-english").textContent, "two");
+
+      // 50ms 뒤 빠른 더블탭 -> 무시되어 여전히 "two" 유지
+      fakeNow += 50;
+      host.querySelector("#fc-known-btn").click();
+      assertEqual(host.querySelector(".flashcard-english").textContent, "two");
+
+      // 250ms 경과 후 repeat 키 이벤트 -> 무시되어 여전히 "two" 유지
+      fakeNow += 250;
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", repeat: true })
+      );
+      assertEqual(host.querySelector(".flashcard-english").textContent, "two");
+
+      // 정상 단일 키 이벤트 -> "three"로 이동
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", repeat: false })
+      );
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "three"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("quizView: 양방향(한→영 & 영→한), 초성 힌트, 유사 뜻 자가 인정 및 진도 반영", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "brave",
+          korean: "용감한",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "calm",
+          korean: "침착한",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "achieve",
+          korean: "성취하다; 이루다",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((i) => i.id),
+        isUnlocked: true,
+      });
+
+      const questions = [
+        {
+          itemId: items[0].id,
+          direction: "ko_to_en",
+          promptKorean: items[0].korean,
+          expectedEnglish: items[0].english,
+          itemType: items[0].itemType,
+          phonetic: "",
+          exampleEn: "",
+          isCumulative: false,
+        },
+        {
+          itemId: items[1].id,
+          direction: "en_to_ko",
+          promptKorean: items[1].korean,
+          expectedEnglish: items[1].english,
+          itemType: items[1].itemType,
+          phonetic: "",
+          exampleEn: "",
+          isCumulative: false,
+        },
+        {
+          itemId: items[2].id,
+          direction: "en_to_ko",
+          promptKorean: items[2].korean,
+          expectedEnglish: items[2].english,
+          itemType: items[2].itemType,
+          phonetic: "",
+          exampleEn: "",
+          isCumulative: false,
+        },
+      ];
+
+      let finishedPayload = null;
+      cleanup = renderQuizView(
+        host,
+        {
+          stage,
+          mode: "first",
+          questions,
+          progressMap: new Map(),
+          settings: createDefaultSettings({ firstQuizPassPercent: 60 }),
+          speechService: createSilentSpeechService(),
+        },
+        {
+          onQuizFinished: async (payload) => {
+            finishedPayload = payload;
+            return {
+              accuracyPercent: 67,
+              passed: true,
+              needsCumulativeQuiz: false,
+              shouldUnlockNextStage: true,
+              updatedStage: { ...stage, isCleared: true, stars: 1 },
+            };
+          },
+          onRetryQuiz: () => {},
+          onStartCumulativeQuiz: () => {},
+          onGoNextStage: () => {},
+          onOpenFlashcard: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      // 1번 문항(한→영): 스펠링 힌트 & 빈 입력 차단 & 정답 제출
+      host.querySelector("#quiz-spell-hint-btn").click();
+      assertTrue(
+        host.querySelector("#quiz-hint-area").textContent.startsWith("b _ _ _ _")
+      );
+      host.querySelector("#quiz-submit-btn").click();
+      assertTrue(host.querySelector("#quiz-next-btn") === null);
+
+      host.querySelector("#quiz-answer-input").value = "BRAVE";
+      host.querySelector("#quiz-submit-btn").click();
+      assertTrue(
+        host.querySelector(".quiz-feedback").classList.contains("correct")
+      );
+      host.querySelector("#quiz-next-btn").click();
+
+      // 2번 문항(영→한): 초성 힌트 확인 후 '모르겠음'(오답) -> 건너뛰기 시 자가 인정 버튼 미노출 확인
+      assertEqual(host.querySelector(".quiz-korean").textContent, "calm");
+      host.querySelector("#quiz-spell-hint-btn").click();
+      assertEqual(
+        host.querySelector("#quiz-hint-area").textContent,
+        "ㅊ ㅊ ㅎ (3글자)"
+      );
+      host.querySelector("#quiz-skip-btn").click();
+      assertTrue(
+        host.querySelector(".quiz-feedback").classList.contains("wrong")
+      );
+      assertTrue(
+        host.querySelector("#quiz-self-approve-btn") === null,
+        "건너뛰기(모르겠음)에서는 유사 뜻 인정 버튼이 나오면 안 됨"
+      );
+      host.querySelector("#quiz-next-btn").click();
+
+      // 3번 문항(영→한): 유사 표현("달성하다") 입력 -> 오답 표시 후 '유사 뜻으로 맞음 인정하기' 클릭
+      assertEqual(host.querySelector(".quiz-korean").textContent, "achieve");
+      host.querySelector("#quiz-answer-input").value = "달성하다";
+      host.querySelector("#quiz-submit-btn").click();
+      assertTrue(
+        host.querySelector(".quiz-feedback").classList.contains("wrong")
+      );
+      const approveBtn = host.querySelector("#quiz-self-approve-btn");
+      assertTrue(approveBtn !== null, "직접 입력 오답 시 자가 인정 버튼 노출");
+      approveBtn.click();
+      assertTrue(
+        host.querySelector(".quiz-feedback").classList.contains("correct"),
+        "자가 인정 후 정답 상태로 전환되어야 함"
+      );
+      host.querySelector("#quiz-next-btn").click();
+
+      await flushAsync();
+      assertTrue(finishedPayload !== null);
+      assertEqual(finishedPayload.correctCount, 2);
+      assertEqual(finishedPayload.totalCount, 3);
+      assertEqual(finishedPayload.wrongQuestions.length, 1);
+      assertEqual(finishedPayload.wrongQuestions[0].expectedEnglish, "calm");
+
+      const achieveProgress = finishedPayload.updatedProgressList.find(
+        (p) => p.itemId === items[2].id
+      );
+      assertEqual(
+        achieveProgress.wrongCount,
+        0,
+        "유사 뜻 인정 시 wrongCount가 증가하지 않아야 함"
+      );
+      assertEqual(achieveProgress.correctCount, 1);
+      assertTrue(
+        host.querySelector("#result-next-stage-btn") !== null,
+        "통과 시 다음 스테이지 버튼 표시"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("quizView: 도중 '← 그만두기' 시 이미 푼 문항의 오답 진도만 저장", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "brave",
+          korean: "용감한",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "calm",
+          korean: "침착한",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((i) => i.id),
+        isUnlocked: true,
+      });
+      const questions = items.map((item) => ({
+        itemId: item.id,
+        direction: "ko_to_en",
+        promptKorean: item.korean,
+        expectedEnglish: item.english,
+        itemType: item.itemType,
+        phonetic: "",
+        exampleEn: "",
+        isCumulative: false,
+      }));
+
+      /** @type {import("../src/models/types.js").WordProgress[]} */
+      let savedPartial = [];
+      cleanup = renderQuizView(
+        host,
+        {
+          stage,
+          mode: "first",
+          questions,
+          progressMap: new Map(),
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+        },
+        {
+          onQuizFinished: async () => {
+            throw new Error("중간 이탈 시 onQuizFinished가 호출되면 안 됨");
+          },
+          onExitWithProgress: async (partialList) => {
+            savedPartial = partialList;
+          },
+          onRetryQuiz: () => {},
+          onStartCumulativeQuiz: () => {},
+          onGoNextStage: () => {},
+          onOpenFlashcard: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      // 1번 문항만 오답('모르겠음') 후 다음 문항에서 그만두기 클릭
+      host.querySelector("#quiz-skip-btn").click();
+      host.querySelector("#quiz-next-btn").click();
+      host.querySelector("#quiz-exit-btn").click();
+      await flushAsync();
+
+      assertEqual(savedPartial.length, 1, "푼 1개 단어 진도만 저장되어야 함");
+      assertEqual(savedPartial[0].itemId, items[0].id);
+      assertEqual(savedPartial[0].wrongCount, 1);
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
+  if (typeof fetch === "function" && typeof indexedDB !== "undefined") {
+    runner.test("E2E 통합 흐름: 샘플 CSV → Stage1 클리어 → Stage2 해금 & 양방향 누적 퀴즈까지 연결", async () => {
+      await deleteIndexedDb(UI_TEST_DB);
+      const repo = new VocaRepository(UI_TEST_DB);
+
+      const response = await fetch("../data/sample_vocab.csv");
+      const buffer = await response.arrayBuffer();
+      const report = importCsvBytes(buffer);
+      await repo.importDeck(report.items, report.stages, {
+        mode: "replace_all",
+      });
+
+      const settings = await repo.getSettings();
+      assertEqual(settings.quizDirection, "mixed");
+
+      const items = await repo.getAllVocabularyItems();
+      const itemsById = new Map(items.map((item) => [item.id, item]));
+
+      let stage1 = await repo.getStage(1);
+      assertEqual(canStartFirstQuiz(stage1, settings).allowed, false);
+      stage1 = { ...stage1, isFlashcardCompleted: true };
+      assertEqual(canStartFirstQuiz(stage1, settings).allowed, true);
+
+      const s1Outcome = evaluateFirstQuizOutcome(
+        stage1,
+        9,
+        10,
+        false,
+        settings
+      );
+      assertEqual(s1Outcome.shouldUnlockNextStage, true);
+      await repo.saveStageAndUnlockNext(
+        s1Outcome.updatedStage,
+        s1Outcome.shouldUnlockNextStage
+      );
+
+      let stage2 = await repo.getStage(2);
+      assertEqual(stage2.isUnlocked, true);
+      stage2 = { ...stage2, isFlashcardCompleted: true };
+
+      const s2FirstOutcome = evaluateFirstQuizOutcome(
+        stage2,
+        8,
+        10,
+        true,
+        settings
+      );
+      assertEqual(s2FirstOutcome.needsCumulativeQuiz, true);
+      assertEqual(s2FirstOutcome.shouldUnlockNextStage, false);
+
+      const stage1Pool = stage1.itemIds.map((id) => itemsById.get(id));
+      const picked = pickCumulativeItems(
+        stage1Pool,
+        new Map(),
+        settings.cumulativeQuestionCount,
+        settings.wrongWeightMultiplier
+      );
+      const cumQuestions = buildQuizQuestions(
+        picked,
+        true,
+        Math.random,
+        settings.quizDirection
+      );
+      assertEqual(cumQuestions.length, 10);
+      assertTrue(
+        cumQuestions.some((q) => q.direction === "ko_to_en") &&
+          cumQuestions.some((q) => q.direction === "en_to_ko"),
+        "혼합 모드 누적 퀴즈에 한→영, 영→한 문제가 모두 포함되어야 함"
+      );
+
+      const s2CumOutcome = evaluateCumulativeQuizOutcome(
+        s2FirstOutcome.updatedStage,
+        9,
+        10,
+        s2FirstOutcome.accuracyPercent,
+        settings
+      );
+      assertEqual(s2CumOutcome.shouldUnlockNextStage, true);
+      await repo.saveStageAndUnlockNext(
+        s2CumOutcome.updatedStage,
+        s2CumOutcome.shouldUnlockNextStage
+      );
+
+      const stage3 = await repo.getStage(3);
+      assertEqual(stage3.isUnlocked, true);
+      repo.close();
+    });
+  }
+}

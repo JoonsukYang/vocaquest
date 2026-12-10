@@ -1,0 +1,394 @@
+import { isCryptoAvailable, setupHiddenPin } from "../src/core/hiddenAuth.js";
+import { SpeechService } from "../src/core/speechService.js";
+import {
+  canStartFirstQuiz,
+  evaluateFirstQuizOutcome,
+} from "../src/core/stageEngine.js";
+import {
+  createDefaultSettings,
+  createStageRecord,
+} from "../src/models/types.js";
+import {
+  openHiddenAuthModal,
+  renderHiddenMenuView,
+} from "../src/ui/hiddenMenuView.js";
+import { assertEqual, assertTrue } from "./assert.js";
+
+/**
+ * 비동기 DOM 이벤트 처리를 한 틱 대기합니다.
+ * @returns {Promise<void>}
+ */
+function flushAsync() {
+  return new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+/**
+ * document.body에 부착된 숨김 테스트 호스트를 생성합니다.
+ * @returns {HTMLDivElement} 테스트 컨테이너
+ */
+function createMountedHost() {
+  const host = document.createElement("div");
+  host.style.position = "fixed";
+  host.style.left = "-9999px";
+  host.style.top = "-9999px";
+  host.setAttribute("aria-hidden", "true");
+  document.body.appendChild(host);
+  return host;
+}
+
+/**
+ * Unit 7 히든 메뉴 UI, PIN 인증 모달(포커스 트랩 포함), PWA 정적 자원 테스트를 등록합니다.
+ * @param {import("./assert.js").TestRunner} runner - 테스트 러너 인스턴스
+ * @returns {void}
+ */
+export function registerHiddenMenuTests(runner) {
+  if (typeof document === "undefined") {
+    return;
+  }
+
+  if (isCryptoAvailable()) {
+    runner.test("hiddenAuthModal: 최초 PIN 등록 → 불일치 거부 → 잠금 해제 및 Tab 포커스 트랩", async () => {
+      const modalRoot = createMountedHost();
+      const outsideBtn = document.createElement("button");
+      outsideBtn.type = "button";
+      outsideBtn.textContent = "outside";
+      modalRoot.before(outsideBtn);
+      let closeModal = () => {};
+
+      try {
+        outsideBtn.focus();
+        let savedSettings = createDefaultSettings();
+        let unlocked = false;
+
+        closeModal = openHiddenAuthModal(modalRoot, savedSettings, {
+          onPinSetup: async (updated) => {
+            savedSettings = updated;
+          },
+          onUnlock: () => {
+            unlocked = true;
+          },
+          onCancel: () => {},
+        });
+
+        // 포커스 트랩: 첫 요소에서 Shift+Tab 시 마지막 요소(#pin-cancel-btn)로 순환
+        const primaryInput = modalRoot.querySelector("#pin-primary-input");
+        const cancelBtn = modalRoot.querySelector("#pin-cancel-btn");
+        primaryInput.focus();
+
+        const shiftTabEvent = new KeyboardEvent("keydown", {
+          key: "Tab",
+          shiftKey: true,
+          cancelable: true,
+        });
+        window.dispatchEvent(shiftTabEvent);
+        assertEqual(
+          shiftTabEvent.defaultPrevented,
+          true,
+          "모달 내 Shift+Tab은 기본 이동을 막고 트랩 처리되어야 함"
+        );
+        if (document.hasFocus()) {
+          assertEqual(document.activeElement, cancelBtn);
+        }
+
+        // 마지막 요소(#pin-cancel-btn)에서 Tab 시 첫 요소(#pin-primary-input)로 순환
+        cancelBtn.focus();
+        const forwardTabEvent = new KeyboardEvent("keydown", {
+          key: "Tab",
+          shiftKey: false,
+          cancelable: true,
+        });
+        window.dispatchEvent(forwardTabEvent);
+        assertEqual(forwardTabEvent.defaultPrevented, true);
+        if (document.hasFocus()) {
+          assertEqual(document.activeElement, primaryInput);
+        }
+
+        // 1. 최초 등록 시 암호 불일치 차단
+        primaryInput.value = "1357";
+        modalRoot.querySelector("#pin-confirm-input").value = "9999";
+        modalRoot.querySelector("#pin-submit-btn").click();
+        await flushAsync();
+        assertEqual(unlocked, false);
+        assertEqual(modalRoot.querySelector("#pin-modal-error").hidden, false);
+
+        // 2. 일치하는 암호로 등록 시 unlocked === true
+        modalRoot.querySelector("#pin-confirm-input").value = "1357";
+        modalRoot.querySelector("#pin-submit-btn").click();
+        await flushAsync();
+        assertEqual(unlocked, true);
+        assertTrue(savedSettings.hiddenPinHash !== null);
+
+        // 3. 이미 등록된 상태에서 오입력 거부 후 정입력 통과
+        unlocked = false;
+        closeModal = openHiddenAuthModal(modalRoot, savedSettings, {
+          onPinSetup: async () => {},
+          onUnlock: () => {
+            unlocked = true;
+          },
+          onCancel: () => {},
+        });
+
+        modalRoot.querySelector("#pin-primary-input").value = "0000";
+        modalRoot.querySelector("#pin-submit-btn").click();
+        await flushAsync();
+        assertEqual(unlocked, false);
+        assertEqual(modalRoot.querySelector("#pin-modal-error").hidden, false);
+
+        modalRoot.querySelector("#pin-primary-input").value = "1357";
+        modalRoot.querySelector("#pin-submit-btn").click();
+        await flushAsync();
+        assertEqual(unlocked, true);
+      } finally {
+        closeModal();
+        outsideBtn.remove();
+        modalRoot.remove();
+      }
+    });
+  }
+
+  runner.test("hiddenMenuView: 1차 퀴즈 해금 조건·통과 기준 변경이 실제 퀴즈 판정에 즉시 반영", async () => {
+    const host = createMountedHost();
+    let cleanup = () => {};
+
+    try {
+      let persistedSettings = createDefaultSettings({
+        requireFlashcardBeforeQuiz: true,
+        firstQuizPassPercent: 80,
+      });
+
+      const stage1 = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: ["w1", "w2"],
+        isUnlocked: true,
+      });
+      const stage2 = createStageRecord({
+        stageNumber: 2,
+        dayNumber: 1,
+        stageIndexInDay: 2,
+        itemIds: ["w3"],
+        isUnlocked: false,
+      });
+
+      let manuallyUnlockedStage = null;
+
+      cleanup = renderHiddenMenuView(
+        host,
+        {
+          settings: persistedSettings,
+          stages: [stage1, stage2],
+          speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+        },
+        {
+          onSaveSettings: async (newSettings) => {
+            persistedSettings = newSettings;
+          },
+          onImportCsv: async () => ({ totalItems: 0, totalStages: 0 }),
+          onUnlockStage: async (stageNumber) => {
+            manuallyUnlockedStage = stageNumber;
+          },
+          onExportBackup: async () => "{}",
+          onRestoreBackup: async () => ({
+            itemCount: 0,
+            stageCount: 0,
+            progressCount: 0,
+          }),
+          onResetSample: async () => {},
+          onClearAll: async () => {},
+          onBackToMap: () => {},
+        }
+      );
+
+      assertEqual(canStartFirstQuiz(stage1, persistedSettings).allowed, false);
+
+      host.querySelector("#setting-require-flashcard").checked = false;
+      host.querySelector("#setting-first-pass").value = "60";
+      host.querySelector("#setting-cum-pass").value = "70";
+      host.querySelector("#setting-quiz-direction").value = "en_to_ko";
+      host.querySelector("#hidden-save-settings-btn").click();
+      await flushAsync();
+
+      assertEqual(persistedSettings.requireFlashcardBeforeQuiz, false);
+      assertEqual(persistedSettings.firstQuizPassPercent, 60);
+      assertEqual(persistedSettings.cumulativeQuizPassPercent, 70);
+      assertEqual(persistedSettings.quizDirection, "en_to_ko");
+
+      assertEqual(canStartFirstQuiz(stage1, persistedSettings).allowed, true);
+      const outcome60 = evaluateFirstQuizOutcome(
+        stage1,
+        6,
+        10,
+        false,
+        persistedSettings
+      );
+      assertEqual(outcome60.passed, true);
+
+      host.querySelector("#hidden-stage-select").value = "2";
+      host.querySelector("#hidden-unlock-stage-btn").click();
+      await flushAsync();
+      assertEqual(manuallyUnlockedStage, 2);
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
+  if (typeof DataTransfer === "function" && typeof File === "function") {
+    runner.test("hiddenMenuView: 유효한 CSV 업로드 성공 및 오류 CSV 차단 검증", async () => {
+      const host = createMountedHost();
+      let cleanup = () => {};
+
+      try {
+        let importedCount = 0;
+        let lastMode = "";
+
+        cleanup = renderHiddenMenuView(
+          host,
+          {
+            settings: createDefaultSettings(),
+            stages: [],
+            speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+          },
+          {
+            onSaveSettings: async () => {},
+            onImportCsv: async (items, _stages, mode) => {
+              importedCount = items.length;
+              lastMode = mode;
+              return { totalItems: items.length, totalStages: 1 };
+            },
+            onUnlockStage: async () => {},
+            onExportBackup: async () => "{}",
+            onRestoreBackup: async () => ({
+              itemCount: 0,
+              stageCount: 0,
+              progressCount: 0,
+            }),
+            onResetSample: async () => {},
+            onClearAll: async () => {},
+            onBackToMap: () => {},
+          }
+        );
+
+        const fileInput = host.querySelector("#hidden-csv-file-input");
+
+        const badDt = new DataTransfer();
+        badDt.items.add(
+          new File(["day,type,english,korean\nbad,word,apple,사과"], "bad.csv", {
+            type: "text/csv",
+          })
+        );
+        fileInput.files = badDt.files;
+        fileInput.dispatchEvent(new Event("change"));
+        await flushAsync();
+
+        assertEqual(importedCount, 0);
+        assertEqual(host.querySelector("#hidden-csv-report").hidden, false);
+        assertTrue(
+          host.querySelector("#hidden-csv-report").textContent.includes("2행")
+        );
+
+        const goodDt = new DataTransfer();
+        goodDt.items.add(
+          new File(
+            ["day,type,english,korean\n1,word,brave,용감한\n1,idiom,give up,포기하다"],
+            "good.csv",
+            { type: "text/csv" }
+          )
+        );
+        fileInput.files = goodDt.files;
+        fileInput.dispatchEvent(new Event("change"));
+        await flushAsync();
+
+        assertEqual(importedCount, 2);
+        assertEqual(lastMode, "merge_by_day");
+        assertTrue(
+          host.querySelector("#hidden-csv-report").textContent.includes("성공")
+        );
+      } finally {
+        cleanup();
+        host.remove();
+      }
+    });
+  }
+
+  if (isCryptoAvailable()) {
+    runner.test("hiddenMenuView: 암호 변경 폼 검증 및 새 암호 저장", async () => {
+      const host = createMountedHost();
+      let cleanup = () => {};
+
+      try {
+        let current = await setupHiddenPin(createDefaultSettings(), "1111");
+
+        cleanup = renderHiddenMenuView(
+          host,
+          {
+            settings: current,
+            stages: [],
+            speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+          },
+          {
+            onSaveSettings: async (updated) => {
+              current = updated;
+            },
+            onImportCsv: async () => ({ totalItems: 0, totalStages: 0 }),
+            onUnlockStage: async () => {},
+            onExportBackup: async () => "{}",
+            onRestoreBackup: async () => ({
+              itemCount: 0,
+              stageCount: 0,
+              progressCount: 0,
+            }),
+            onResetSample: async () => {},
+            onClearAll: async () => {},
+            onBackToMap: () => {},
+          }
+        );
+
+        const oldSalt = current.hiddenPinSalt;
+        host.querySelector("#pin-current").value = "1111";
+        host.querySelector("#pin-new").value = "2222";
+        host.querySelector("#pin-new-confirm").value = "2222";
+        host.querySelector("#hidden-change-pin-btn").click();
+        await flushAsync();
+
+        assertTrue(current.hiddenPinSalt !== oldSalt, "새 솔트가 생성되어야 함");
+        assertTrue(
+          host.querySelector("#hidden-data-status").textContent.includes("변경")
+        );
+      } finally {
+        cleanup();
+        host.remove();
+      }
+    });
+  }
+
+  if (typeof fetch === "function") {
+    runner.test("PWA 정적 자산(manifest.json, SVG/PNG 아이콘, sw.js) 정상 응답 검증", async () => {
+      const manifestRes = await fetch("../manifest.json");
+      assertTrue(manifestRes.ok, "manifest.json 응답 확인");
+      const manifest = await manifestRes.json();
+      assertEqual(manifest.display, "standalone");
+      assertEqual(manifest.start_url, "./index.html");
+      assertTrue(
+        manifest.icons.some((i) => i.sizes === "192x192" && i.type === "image/png"),
+        "192x192 PNG 아이콘 포함 확인"
+      );
+      assertTrue(
+        manifest.icons.some((i) => i.sizes === "512x512" && i.type === "image/png"),
+        "512x512 PNG 아이콘 포함 확인"
+      );
+
+      for (const path of [
+        "../icons/icon.svg",
+        "../icons/icon-180.png",
+        "../icons/icon-192.png",
+        "../icons/icon-512.png",
+        "../sw.js",
+      ]) {
+        const res = await fetch(path);
+        assertTrue(res.ok, `${path} 응답 확인 (HTTP ${res.status})`);
+      }
+    });
+  }
+}

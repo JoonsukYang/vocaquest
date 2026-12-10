@@ -1,0 +1,222 @@
+import { parseCsvText } from "../src/core/csvImporter.js";
+import {
+  createDefaultSettings,
+  createWordProgress,
+} from "../src/models/types.js";
+import {
+  VocaRepository,
+  deleteIndexedDb,
+  requestPersistentStorage,
+} from "../src/storage/db.js";
+import {
+  assertDeepEqual,
+  assertEqual,
+  assertTrue,
+} from "./assert.js";
+
+const TEST_DB_NAME = "vocaquest_test_db";
+
+/**
+ * 테스트용 Day CSV 텍스트를 생성합니다.
+ * @param {number} dayNumber - Day 번호
+ * @returns {string} 30개 항목(단어 27 + 관용구 3) CSV 문자열
+ */
+function buildTestDayCsv(dayNumber) {
+  const lines = ["day,type,english,korean"];
+  for (let i = 1; i <= 27; i += 1) {
+    lines.push(`${dayNumber},word,word_${dayNumber}_${i},뜻_${i}`);
+  }
+  for (let i = 1; i <= 3; i += 1) {
+    lines.push(`${dayNumber},idiom,idiom_${dayNumber}_${i},숙어_${i}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 비동기 함수 호출 시 기대한 예외가 발생하는지 검증합니다.
+ * @param {() => Promise<unknown>} asyncFn - 비동기 함수
+ * @param {Function} [ExpectedError] - 기대하는 예외 클래스
+ * @returns {Promise<Error>} 발생한 예외
+ */
+async function assertRejects(asyncFn, ExpectedError = Error) {
+  let caught = null;
+  try {
+    await asyncFn();
+  } catch (err) {
+    caught = err;
+  }
+  if (!caught) {
+    throw new Error("예상된 비동기 예외가 발생하지 않았습니다.");
+  }
+  if (ExpectedError && !(caught instanceof ExpectedError)) {
+    throw new Error(
+      `비동기 예외 타입 불일치 (기대: ${ExpectedError.name}, 실제: ${caught.constructor.name})`
+    );
+  }
+  return caught;
+}
+
+/**
+ * Unit 4 IndexedDB 영속성 및 JSON 백업/복원 테스트를 등록합니다.
+ * @param {import("./assert.js").TestRunner} runner - 테스트 러너 인스턴스
+ * @returns {void}
+ */
+export function registerDbTests(runner) {
+  if (typeof indexedDB === "undefined") {
+    return;
+  }
+
+  runner.test("IndexedDB: 설정 저장 후 DB 재연결(새로고침 시뮬레이션) 시 값 유지", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+
+    const repo1 = new VocaRepository(TEST_DB_NAME);
+    const initial = await repo1.getSettings();
+    assertEqual(initial.firstQuizPassPercent, 80);
+
+    const updated = createDefaultSettings({
+      firstQuizPassPercent: 90,
+      cumulativeQuizPassPercent: 85,
+      requireFlashcardBeforeQuiz: false,
+      cumulativeQuestionCount: 15,
+    });
+    await repo1.saveSettings(updated);
+    repo1.close();
+
+    // 새 인스턴스로 다시 열어 영구 저장 확인
+    const repo2 = new VocaRepository(TEST_DB_NAME);
+    const reloaded = await repo2.getSettings();
+    assertEqual(reloaded.firstQuizPassPercent, 90);
+    assertEqual(reloaded.cumulativeQuizPassPercent, 85);
+    assertEqual(reloaded.requireFlashcardBeforeQuiz, false);
+    assertEqual(reloaded.cumulativeQuestionCount, 15);
+    repo2.close();
+  });
+
+  runner.test("IndexedDB: Day1 임포트 → Stage 클리어 해금 → Day2 병합 임포트 시 기존 진도 보존", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const day1Report = parseCsvText(buildTestDayCsv(1));
+    const res1 = await repo.importDeck(day1Report.items, day1Report.stages, {
+      mode: "merge_by_day",
+    });
+    assertEqual(res1.totalItems, 30);
+    assertEqual(res1.totalStages, 3);
+
+    // Stage 1 클리어 -> Stage 2 해금
+    const stage1 = await repo.getStage(1);
+    const clearedStage1 = {
+      ...stage1,
+      isFlashcardCompleted: true,
+      isFirstQuizPassed: true,
+      isCleared: true,
+      bestFirstRate: 90,
+      stars: 2,
+    };
+    const unlockResult = await repo.saveStageAndUnlockNext(clearedStage1, true);
+    assertTrue(unlockResult.unlockedNextStage !== null, "Stage 2가 해금되어야 함");
+    assertEqual(unlockResult.unlockedNextStage.stageNumber, 2);
+    assertEqual(unlockResult.unlockedNextStage.isUnlocked, true);
+
+    // Day 2 추가 임포트 (Stage 3이 아직 클리어 전이므로 Stage 4는 잠금 상태여야 함)
+    const day2Report = parseCsvText(buildTestDayCsv(2));
+    const res2 = await repo.importDeck(day2Report.items, day2Report.stages, {
+      mode: "merge_by_day",
+    });
+    assertEqual(res2.totalItems, 60);
+    assertEqual(res2.totalStages, 6);
+
+    const stagesAfterMerge = await repo.getAllStages();
+    assertEqual(stagesAfterMerge[0].isCleared, true, "기존 Stage 1 클리어 유지");
+    assertEqual(stagesAfterMerge[0].stars, 2);
+    assertEqual(stagesAfterMerge[1].isUnlocked, true, "기존 Stage 2 해금 유지");
+    assertEqual(stagesAfterMerge[2].isCleared, false, "Stage 3은 미클리어");
+    assertEqual(
+      stagesAfterMerge[3].isUnlocked,
+      false,
+      "Stage 3 미클리어 상태이므로 Day2 첫 Stage 4는 잠겨 있어야 함"
+    );
+    assertEqual(stagesAfterMerge[3].dayNumber, 2);
+
+    // Stage 3 클리어 시 Stage 4가 자동 해금되는지 확인
+    await repo.saveStageAndUnlockNext(
+      { ...stagesAfterMerge[2], isCleared: true, isFirstQuizPassed: true },
+      true
+    );
+    const stage4 = await repo.getStage(4);
+    assertEqual(stage4.isUnlocked, true);
+
+    repo.close();
+  });
+
+  runner.test("IndexedDB: JSON 내보내기 → 전체 초기화 → JSON 복원 및 손상 JSON 거부", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const day1Report = parseCsvText(buildTestDayCsv(1));
+    await repo.importDeck(day1Report.items, day1Report.stages);
+    await repo.saveSettings(
+      createDefaultSettings({ firstQuizPassPercent: 75 })
+    );
+
+    const targetItem = day1Report.items[0];
+    await repo.saveWordProgressBatch([
+      {
+        ...createWordProgress(targetItem.id),
+        wrongCount: 3,
+        correctCount: 5,
+        streak: 2,
+        lastStudiedAt: "2026-12-08T12:00:00.000Z",
+      },
+    ]);
+
+    const backupJson = await repo.exportBackupJson();
+
+    // 전체 초기화 후 빈 상태 확인
+    await repo.clearAllData();
+    assertEqual((await repo.getAllVocabularyItems()).length, 0);
+    assertEqual((await repo.getAllStages()).length, 0);
+    assertEqual((await repo.getAllWordProgress()).size, 0);
+
+    // 복원 수행
+    const restoreSummary = await repo.importBackupJson(backupJson);
+    assertEqual(restoreSummary.itemCount, 30);
+    assertEqual(restoreSummary.stageCount, 3);
+    assertEqual(restoreSummary.progressCount, 1);
+
+    const restoredItems = await repo.getAllVocabularyItems();
+    const restoredProgress = await repo.getWordProgress(targetItem.id);
+    const restoredSettings = await repo.getSettings();
+
+    assertEqual(restoredItems.length, 30);
+    assertDeepEqual(restoredProgress, {
+      itemId: targetItem.id,
+      wrongCount: 3,
+      correctCount: 5,
+      streak: 2,
+      lastStudiedAt: "2026-12-08T12:00:00.000Z",
+    });
+    assertEqual(restoredSettings.firstQuizPassPercent, 75);
+
+    // 잘못된 JSON 복원 시도 시 예외가 발생하고 기존 데이터(30개)는 보존되어야 함
+    await assertRejects(() => repo.importBackupJson("{broken json"), SyntaxError);
+    await assertRejects(
+      () => repo.importBackupJson({ version: 999 }),
+      RangeError
+    );
+    assertEqual((await repo.getAllVocabularyItems()).length, 30);
+
+    repo.close();
+  });
+
+  runner.test("requestPersistentStorage: 지원 여부 및 상태 객체 정상 반환", async () => {
+    const status = await requestPersistentStorage();
+    assertEqual(typeof status.supported, "boolean");
+    assertEqual(typeof status.persisted, "boolean");
+    assertTrue(
+      typeof status.message === "string" && status.message.length > 0,
+      "상태 안내 메시지 포함"
+    );
+  });
+}
+

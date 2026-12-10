@@ -1,0 +1,712 @@
+import { createWordProgress } from "../models/types.js";
+
+const MIN_WORD_WEIGHT = 0.5;
+const STREAK_WEIGHT_DECAY = 0.3;
+
+const HANGUL_SYLLABLE_START = 0xac00;
+const HANGUL_SYLLABLE_END = 0xd7a3;
+const HANGUL_CHOSEONG_LIST = [
+  "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ",
+  "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+];
+
+/**
+ * 배열을 무작위 순서로 섞은 새 배열을 반환합니다.
+ * @template T
+ * @param {T[]} items - 원본 배열
+ * @param {() => number} [randomFn] - 0 이상 1 미만 난수 함수
+ * @returns {T[]} 섞인 새 배열
+ */
+function shuffleCopy(items, randomFn = Math.random) {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(randomFn() * (i + 1));
+    const temp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = temp;
+  }
+  return copy;
+}
+
+/**
+ * 한글 음절 1글자의 초성을 추출합니다. 한글 음절이 아니면 원래 문자를 반환합니다.
+ * @param {string} ch - 단일 문자
+ * @returns {string} 초성 또는 원본 문자
+ */
+function toHangulChoseong(ch) {
+  const code = ch.charCodeAt(0);
+  if (code < HANGUL_SYLLABLE_START || code > HANGUL_SYLLABLE_END) {
+    return ch;
+  }
+  const index = Math.floor((code - HANGUL_SYLLABLE_START) / 588);
+  return HANGUL_CHOSEONG_LIST[index] ?? ch;
+}
+
+/**
+ * 1차 퀴즈를 시작할 수 있는지(스테이지 해금 및 히든 메뉴 선행 조건) 판정합니다.
+ * @param {import("../models/types.js").StageRecord} stage - 대상 스테이지 레코드
+ * @param {import("../models/types.js").AppSettings} settings - 앱 설정
+ * @returns {{ allowed: boolean, reason: string }} 시작 가능 여부와 불가 사유
+ * @throws {TypeError} 인자 타입이 올바르지 않을 때 발생
+ */
+export function canStartFirstQuiz(stage, settings) {
+  if (!stage || typeof stage !== "object") {
+    throw new TypeError("stage 객체가 필요합니다.");
+  }
+  if (!settings || typeof settings !== "object") {
+    throw new TypeError("settings 객체가 필요합니다.");
+  }
+
+  if (!stage.isUnlocked) {
+    return {
+      allowed: false,
+      reason: "이전 스테이지를 먼저 클리어해야 이 스테이지를 진행할 수 있습니다.",
+    };
+  }
+
+  if (settings.requireFlashcardBeforeQuiz && !stage.isFlashcardCompleted) {
+    return {
+      allowed: false,
+      reason: "플래시카드 10개를 먼저 모두 숙지해야 1차 퀴즈가 해금됩니다.",
+    };
+  }
+
+  return { allowed: true, reason: "" };
+}
+
+/**
+ * 정답 수와 전체 문항 수로 백분율 정답률(0~100 정수)을 계산합니다.
+ * @param {number} correctCount - 맞힌 문항 수
+ * @param {number} totalCount - 전체 문항 수
+ * @returns {number} 반올림된 정답률 (0~100)
+ * @throws {RangeError} 문항 수 범위가 잘못되었을 때 발생
+ */
+export function calculateAccuracyPercent(correctCount, totalCount) {
+  if (!Number.isInteger(totalCount) || totalCount < 1) {
+    throw new RangeError("totalCount는 1 이상의 정수여야 합니다.");
+  }
+  if (
+    !Number.isInteger(correctCount) ||
+    correctCount < 0 ||
+    correctCount > totalCount
+  ) {
+    throw new RangeError("correctCount는 0 이상 totalCount 이하의 정수여야 합니다.");
+  }
+
+  return Math.round((correctCount / totalCount) * 100);
+}
+
+/**
+ * 스테이지 클리어 시 획득할 별점(1~3)을 계산합니다.
+ * @param {number} firstRate - 1차 퀴즈 정답률 (0~100)
+ * @param {number} cumulativeRate - 누적 퀴즈 정답률 (0~100)
+ * @param {boolean} hasCumulativeQuiz - 누적 퀴즈 포함 여부
+ * @returns {number} 별점 (1~3)
+ * @throws {RangeError} 정답률이 0~100 범위를 벗어날 때 발생
+ */
+export function calculateStars(firstRate, cumulativeRate, hasCumulativeQuiz) {
+  if (
+    typeof firstRate !== "number" ||
+    Number.isNaN(firstRate) ||
+    firstRate < 0 ||
+    firstRate > 100
+  ) {
+    throw new RangeError("firstRate는 0~100 사이의 숫자여야 합니다.");
+  }
+  if (
+    typeof cumulativeRate !== "number" ||
+    Number.isNaN(cumulativeRate) ||
+    cumulativeRate < 0 ||
+    cumulativeRate > 100
+  ) {
+    throw new RangeError("cumulativeRate는 0~100 사이의 숫자여야 합니다.");
+  }
+
+  const effectiveRate = hasCumulativeQuiz
+    ? Math.round((firstRate + cumulativeRate) / 2)
+    : Math.round(firstRate);
+
+  if (effectiveRate >= 95) {
+    return 3;
+  }
+  if (effectiveRate >= 88) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * 1차 퀴즈 결과를 반영하여 스테이지 상태와 누적 퀴즈/다음 스테이지 해금 여부를 계산합니다.
+ * @param {import("../models/types.js").StageRecord} stage - 현재 스테이지
+ * @param {number} correctCount - 1차 퀴즈 정답 수
+ * @param {number} totalCount - 1차 퀴즈 전체 문항 수
+ * @param {boolean} hasPreviousClearedStages - 이전에 클리어한 스테이지가 존재하는지 여부
+ * @param {import("../models/types.js").AppSettings} settings - 앱 설정
+ * @returns {{
+ *   updatedStage: import("../models/types.js").StageRecord,
+ *   accuracyPercent: number,
+ *   passed: boolean,
+ *   needsCumulativeQuiz: boolean,
+ *   shouldUnlockNextStage: boolean
+ * }} 1차 퀴즈 판정 결과
+ */
+export function evaluateFirstQuizOutcome(
+  stage,
+  correctCount,
+  totalCount,
+  hasPreviousClearedStages,
+  settings
+) {
+  if (!stage || typeof stage !== "object") {
+    throw new TypeError("stage 객체가 필요합니다.");
+  }
+  if (!settings || typeof settings !== "object") {
+    throw new TypeError("settings 객체가 필요합니다.");
+  }
+
+  const accuracyPercent = calculateAccuracyPercent(correctCount, totalCount);
+  const passed = accuracyPercent >= settings.firstQuizPassPercent;
+  const needsCumulativeQuiz = passed && Boolean(hasPreviousClearedStages);
+  const clearsImmediately = passed && !hasPreviousClearedStages;
+
+  const earnedStars = clearsImmediately
+    ? calculateStars(accuracyPercent, 0, false)
+    : 0;
+
+  /** @type {import("../models/types.js").StageRecord} */
+  const updatedStage = {
+    ...stage,
+    itemIds: [...stage.itemIds],
+    bestFirstRate: Math.max(stage.bestFirstRate, accuracyPercent),
+    isFirstQuizPassed: stage.isFirstQuizPassed || passed,
+    isCleared: stage.isCleared || clearsImmediately,
+    stars: Math.max(stage.stars, earnedStars),
+  };
+
+  return {
+    updatedStage,
+    accuracyPercent,
+    passed,
+    needsCumulativeQuiz,
+    shouldUnlockNextStage: clearsImmediately,
+  };
+}
+
+/**
+ * 누적 퀴즈 결과를 반영하여 스테이지 최종 클리어 및 다음 스테이지 해금 여부를 계산합니다.
+ * @param {import("../models/types.js").StageRecord} stage - 현재 스테이지
+ * @param {number} correctCount - 누적 퀴즈 정답 수
+ * @param {number} totalCount - 누적 퀴즈 전체 문항 수
+ * @param {number} firstRateForRun - 이번 플레이(또는 최고) 1차 퀴즈 정답률
+ * @param {import("../models/types.js").AppSettings} settings - 앱 설정
+ * @returns {{
+ *   updatedStage: import("../models/types.js").StageRecord,
+ *   accuracyPercent: number,
+ *   passed: boolean,
+ *   shouldUnlockNextStage: boolean
+ * }} 누적 퀴즈 판정 결과
+ */
+export function evaluateCumulativeQuizOutcome(
+  stage,
+  correctCount,
+  totalCount,
+  firstRateForRun,
+  settings
+) {
+  if (!stage || typeof stage !== "object") {
+    throw new TypeError("stage 객체가 필요합니다.");
+  }
+  if (!settings || typeof settings !== "object") {
+    throw new TypeError("settings 객체가 필요합니다.");
+  }
+
+  const accuracyPercent = calculateAccuracyPercent(correctCount, totalCount);
+  const passed = accuracyPercent >= settings.cumulativeQuizPassPercent;
+  const effectiveFirstRate = Math.max(stage.bestFirstRate, firstRateForRun);
+  const earnedStars = passed
+    ? calculateStars(effectiveFirstRate, accuracyPercent, true)
+    : 0;
+
+  /** @type {import("../models/types.js").StageRecord} */
+  const updatedStage = {
+    ...stage,
+    itemIds: [...stage.itemIds],
+    bestCumulativeRate: Math.max(stage.bestCumulativeRate, accuracyPercent),
+    isCleared: stage.isCleared || passed,
+    stars: Math.max(stage.stars, earnedStars),
+  };
+
+  return {
+    updatedStage,
+    accuracyPercent,
+    passed,
+    shouldUnlockNextStage: passed,
+  };
+}
+
+/**
+ * 단어의 누적 오답 횟수와 연속 정답 수를 바탕으로 출제 가중치를 계산합니다.
+ * 많이 틀린 단어일수록 높은 가중치를 받아 누적 퀴즈에서 자주 출제됩니다.
+ * @param {import("../models/types.js").WordProgress | undefined | null} progress - 단어 학습 진도
+ * @param {number} wrongWeightMultiplier - 오답 가중치 배수 (0 이상)
+ * @returns {number} 최소 0.5 이상의 가중치
+ * @throws {RangeError} 배수가 음수이거나 숫자가 아닐 때 발생
+ */
+export function calculateWordWeight(progress, wrongWeightMultiplier) {
+  if (
+    typeof wrongWeightMultiplier !== "number" ||
+    Number.isNaN(wrongWeightMultiplier) ||
+    wrongWeightMultiplier < 0
+  ) {
+    throw new RangeError("wrongWeightMultiplier는 0 이상의 숫자여야 합니다.");
+  }
+
+  if (!progress) {
+    return 1.0;
+  }
+
+  const rawWeight =
+    1.0 +
+    progress.wrongCount * wrongWeightMultiplier -
+    progress.streak * STREAK_WEIGHT_DECAY;
+
+  return Math.max(MIN_WORD_WEIGHT, Math.round(rawWeight * 10000) / 10000);
+}
+
+/**
+ * 클리어한 이전 스테이지들의 단어 풀에서 오답 가중치 비복원 랜덤 추출을 수행합니다.
+ * @param {import("../models/types.js").VocabularyItem[]} poolItems - 누적 후보 단어 목록
+ * @param {Map<string, import("../models/types.js").WordProgress> | Record<string, import("../models/types.js").WordProgress>} progressSource - 단어별 진도 맵
+ * @param {number} targetCount - 출제 목표 문항 수
+ * @param {number} wrongWeightMultiplier - 오답 가중치 배수
+ * @param {() => number} [randomFn] - 0 이상 1 미만 난수 함수
+ * @returns {import("../models/types.js").VocabularyItem[]} 중복 없이 추출된 누적 문제 단어 목록
+ * @throws {TypeError | RangeError} 후보 풀이 비어 있거나 파라미터가 잘못되었을 때 발생
+ */
+export function pickCumulativeItems(
+  poolItems,
+  progressSource,
+  targetCount,
+  wrongWeightMultiplier,
+  randomFn = Math.random
+) {
+  if (!Array.isArray(poolItems) || poolItems.length === 0) {
+    throw new RangeError("누적 퀴즈를 출제할 이전 스테이지 단어가 없습니다.");
+  }
+  if (!Number.isInteger(targetCount) || targetCount < 1) {
+    throw new RangeError("targetCount는 1 이상의 정수여야 합니다.");
+  }
+  if (typeof randomFn !== "function") {
+    throw new TypeError("randomFn은 함수여야 합니다.");
+  }
+
+  const getProgress = (itemId) => {
+    if (progressSource instanceof Map) {
+      return progressSource.get(itemId) ?? null;
+    }
+    if (progressSource && typeof progressSource === "object") {
+      return progressSource[itemId] ?? null;
+    }
+    return null;
+  };
+
+  const candidates = poolItems.map((item) => ({
+    item,
+    weight: calculateWordWeight(getProgress(item.id), wrongWeightMultiplier),
+  }));
+
+  const pickCount = Math.min(targetCount, candidates.length);
+  /** @type {import("../models/types.js").VocabularyItem[]} */
+  const selected = [];
+
+  for (let i = 0; i < pickCount; i += 1) {
+    let totalWeight = 0;
+    for (const entry of candidates) {
+      totalWeight += entry.weight;
+    }
+
+    const threshold = randomFn() * totalWeight;
+    let cumulative = 0;
+    let chosenIndex = candidates.length - 1;
+
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      cumulative += candidates[idx].weight;
+      if (cumulative >= threshold) {
+        chosenIndex = idx;
+        break;
+      }
+    }
+
+    selected.push(candidates[chosenIndex].item);
+    candidates.splice(chosenIndex, 1);
+  }
+
+  return selected;
+}
+
+/**
+ * 단어 목록을 지정된 출제 방향("mixed" | "ko_to_en" | "en_to_ko")의 퀴즈 문항 배열로 변환합니다.
+ * "mixed" 모드에서는 두 방향을 균형 있게 배정한 뒤 순서를 다시 섞습니다.
+ * @param {import("../models/types.js").VocabularyItem[]} items - 출제할 단어 목록
+ * @param {boolean} isCumulative - 누적 퀴즈 여부
+ * @param {() => number} [randomFn] - 난수 함수
+ * @param {import("../models/types.js").QuizDirectionMode} [directionMode] - 출제 방향 모드 (기본값: "mixed")
+ * @returns {import("../models/types.js").QuizQuestion[]} 생성된 퀴즈 문항 목록
+ * @throws {RangeError | TypeError} 단어 목록이 비어 있거나 방향 모드가 잘못되었을 때 발생
+ */
+export function buildQuizQuestions(
+  items,
+  isCumulative,
+  randomFn = Math.random,
+  directionMode = "mixed"
+) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new RangeError("퀴즈 문항을 생성할 단어가 최소 1개 이상 필요합니다.");
+  }
+  if (
+    directionMode !== "mixed" &&
+    directionMode !== "ko_to_en" &&
+    directionMode !== "en_to_ko"
+  ) {
+    throw new TypeError(
+      'directionMode는 "mixed", "ko_to_en", "en_to_ko" 중 하나여야 합니다.'
+    );
+  }
+
+  const shuffledItems = shuffleCopy(items, randomFn);
+
+  /** @type {import("../models/types.js").QuestionDirection[]} */
+  let directions;
+  if (directionMode === "ko_to_en" || directionMode === "en_to_ko") {
+    directions = shuffledItems.map(() => directionMode);
+  } else {
+    const startWithKoToEn = randomFn() < 0.5;
+    const assigned = shuffledItems.map((_, idx) =>
+      (idx + (startWithKoToEn ? 0 : 1)) % 2 === 0 ? "ko_to_en" : "en_to_ko"
+    );
+    directions = shuffleCopy(assigned, randomFn);
+  }
+
+  return shuffledItems.map((item, idx) => ({
+    itemId: item.id,
+    direction: directions[idx],
+    promptKorean: item.korean,
+    expectedEnglish: item.english,
+    itemType: item.itemType,
+    phonetic: item.phonetic,
+    exampleEn: item.exampleEn,
+    isCumulative: Boolean(isCumulative),
+  }));
+}
+
+/**
+ * 한글→영어 스펠링 타이핑 시 막히는 학생을 위한 단계별 마스킹 힌트를 생성합니다.
+ * @param {string} expectedEnglish - 정답 영어 단어/관용구
+ * @param {1 | 2} [hintLevel] - 1: 첫 글자 공개, 2: 단어 앞 절반 공개
+ * @returns {string} 마스킹된 힌트 문자열 (예: "a _ _ _ _ _ _ (7글자)")
+ * @throws {TypeError | RangeError} 입력 문자열이 비어 있거나 힌트 레벨이 유효하지 않을 때 발생
+ */
+export function buildTypingHint(expectedEnglish, hintLevel = 1) {
+  if (typeof expectedEnglish !== "string" || expectedEnglish.trim() === "") {
+    throw new TypeError("expectedEnglish는 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (hintLevel !== 1 && hintLevel !== 2) {
+    throw new RangeError("hintLevel은 1 또는 2여야 합니다.");
+  }
+
+  const tokens = expectedEnglish.trim().split(/\s+/);
+  let totalLetters = 0;
+
+  const maskedTokens = tokens.map((token) => {
+    totalLetters += token.length;
+    if (token.length <= 1) {
+      return "_";
+    }
+
+    const revealCount =
+      hintLevel === 1 ? 1 : Math.max(1, Math.ceil(token.length / 2));
+
+    const chars = Array.from(token).map((ch, idx) => {
+      if (idx < revealCount || ch === "-" || ch === "'") {
+        return ch;
+      }
+      return "_";
+    });
+    return chars.join(" ");
+  });
+
+  const lengthSummary =
+    tokens.length > 1
+      ? `(${tokens.length}단어, ${totalLetters}글자)`
+      : `(${totalLetters}글자)`;
+
+  return `${maskedTokens.join("   ")} ${lengthSummary}`;
+}
+
+/**
+ * 한국어 뜻 문자열에서 앞쪽 대표 뜻 1개를 정제해 추출합니다.
+ * @param {string} rawKorean - 원본 한국어 뜻 문자열
+ * @returns {string} 기호·보조사 접두가 제거된 대표 뜻
+ */
+function extractPrimaryKoreanMeaning(rawKorean) {
+  const firstSegment = rawKorean.split(/[;,\/]/)[0] ?? rawKorean;
+  const cleaned = firstSegment
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/^(?:~|\.\.\.)\s*(?:에게|으로|에서|부터|까지|처럼|보다|을|를|이|가|의|에|와|과|로)?\s*/g, "")
+    .replace(/~/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || firstSegment.trim();
+}
+
+/**
+ * 영어→한국어 뜻 타이핑 시 사용할 1단계(초성) / 2단계(앞 절반 + 초성) 힌트를 생성합니다.
+ * @param {string} expectedKorean - 정답 한국어 뜻
+ * @param {1 | 2} [hintLevel] - 1: 초성 힌트, 2: 앞 절반 음절 공개 + 나머지 초성
+ * @returns {string} 한국어 힌트 문자열 (예: "ㅅ ㅊ ㅎ ㄷ (4글자)")
+ * @throws {TypeError | RangeError} 입력이 비어 있거나 힌트 레벨이 유효하지 않을 때 발생
+ */
+export function buildKoreanTypingHint(expectedKorean, hintLevel = 1) {
+  if (typeof expectedKorean !== "string" || expectedKorean.trim() === "") {
+    throw new TypeError("expectedKorean은 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (hintLevel !== 1 && hintLevel !== 2) {
+    throw new RangeError("hintLevel은 1 또는 2여야 합니다.");
+  }
+
+  const primary = extractPrimaryKoreanMeaning(expectedKorean);
+  const tokens = primary.split(/\s+/).filter((t) => t.length > 0);
+  let totalChars = 0;
+
+  const maskedTokens = tokens.map((token) => {
+    const chars = Array.from(token);
+    totalChars += chars.length;
+
+    const revealCount =
+      hintLevel === 1 ? 0 : Math.max(1, Math.ceil(chars.length / 2));
+
+    return chars
+      .map((ch, idx) => (idx < revealCount ? ch : toHangulChoseong(ch)))
+      .join(" ");
+  });
+
+  return `${maskedTokens.join("   ")} (${totalChars}글자)`;
+}
+
+/**
+ * 영어 타이핑 답안을 채점용 표준 형식으로 정규화합니다.
+ * 앞뒤/연속 공백, 대소문자, 모바일 스마트 아포스트로피(’→'), 끝 마침표를 정리합니다.
+ * @param {string} text - 원본 입력 문자열
+ * @returns {string} 정규화된 문자열
+ * @throws {TypeError} 문자열이 아닐 때 발생
+ */
+export function normalizeEnglishAnswer(text) {
+  if (typeof text !== "string") {
+    throw new TypeError("답안은 문자열이어야 합니다.");
+  }
+
+  return text
+    .trim()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\s+/g, " ")
+    .replace(/[.!?]+$/, "")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * 한국어 뜻 문자열을 공백/기호 없는 비교용 문자열로 정규화합니다.
+ * @param {string} text - 원본 한국어 뜻
+ * @returns {string} 정규화된 한국어 문자열
+ * @throws {TypeError} 문자열이 아닐 때 발생
+ */
+export function normalizeKoreanMeaning(text) {
+  if (typeof text !== "string") {
+    throw new TypeError("한국어 답안은 문자열이어야 합니다.");
+  }
+
+  return text
+    .trim()
+    .replace(/[~()…]/g, "")
+    .replace(/\s+/g, "")
+    .replace(/[.!?]+/g, "")
+    .toLowerCase();
+}
+
+/**
+ * 단일 한국어 문자열에서 괄호·접두 조사·"하다" 어미를 정규화한 비교 후보 배열을 생성합니다.
+ * @param {string} rawText - 원본 한국어 문자열
+ * @returns {string[]} 정규화된 변형 문자열 배열
+ */
+function buildKoreanVariantsForSegment(rawText) {
+  /** @type {Set<string>} */
+  const variants = new Set();
+
+  const candidateSources = [
+    rawText.replace(/\([^)]*\)/g, " "),
+    rawText.replace(/[()]/g, " "),
+  ];
+
+  for (const src of candidateSources) {
+    const placeholderStripped = src.replace(
+      /(?:~|\.\.\.)\s*(?:에게|으로|에서|부터|까지|처럼|보다|을|를|이|가|의|에|와|과|로)?\s*/g,
+      ""
+    );
+
+    for (const variantText of [src, placeholderStripped]) {
+      const compact = normalizeKoreanMeaning(variantText);
+      if (compact.length > 0) {
+        variants.add(compact);
+        // 2음절 이상 어간 + "하다" (예: "성취하다" -> "성취") 허용
+        if (compact.endsWith("하다") && compact.length >= 4) {
+          variants.add(compact.slice(0, -2));
+        }
+      }
+    }
+  }
+
+  return Array.from(variants);
+}
+
+/**
+ * 정답 한국어 뜻 문자열("; , /" 구분 가능)에서 허용 가능한 정규화 변형 집합을 생성합니다.
+ * @param {string} expectedKorean - 정답 한국어 문자열
+ * @returns {string[]} 허용되는 정규화 문자열 배열
+ */
+function buildAcceptedKoreanVariants(expectedKorean) {
+  /** @type {Set<string>} */
+  const variants = new Set();
+
+  const segments = expectedKorean
+    .split(/[;,\/]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  for (const segment of segments) {
+    for (const v of buildKoreanVariantsForSegment(segment)) {
+      variants.add(v);
+    }
+  }
+
+  return Array.from(variants);
+}
+
+/**
+ * 학생이 타이핑한 영어 답안을 정답과 비교 채점합니다.
+ * 복수 표기("/" 또는 ";")가 있는 경우 어느 하나와 일치해도 정답으로 인정합니다.
+ * @param {string} userInput - 학생의 입력 문자열
+ * @param {string} expectedEnglish - 정답 영어 문자열
+ * @returns {{
+ *   isCorrect: boolean,
+ *   isBlank: boolean,
+ *   normalizedInput: string,
+ *   acceptedAnswers: string[]
+ * }} 채점 결과
+ */
+export function gradeTypingAnswer(userInput, expectedEnglish) {
+  if (typeof userInput !== "string") {
+    throw new TypeError("userInput은 문자열이어야 합니다.");
+  }
+  if (typeof expectedEnglish !== "string" || expectedEnglish.trim() === "") {
+    throw new TypeError("expectedEnglish는 비어 있지 않은 문자열이어야 합니다.");
+  }
+
+  const normalizedInput = normalizeEnglishAnswer(userInput);
+  const acceptedAnswers = expectedEnglish
+    .split(/[\/;]/)
+    .map((candidate) => normalizeEnglishAnswer(candidate))
+    .filter((candidate) => candidate.length > 0);
+
+  if (normalizedInput === "") {
+    return {
+      isCorrect: false,
+      isBlank: true,
+      normalizedInput,
+      acceptedAnswers,
+    };
+  }
+
+  const isCorrect = acceptedAnswers.includes(normalizedInput);
+  return {
+    isCorrect,
+    isBlank: false,
+    normalizedInput,
+    acceptedAnswers,
+  };
+}
+
+/**
+ * 학생이 타이핑한 한국어 뜻을 유연하게 채점합니다.
+ * 복수 뜻("; , /"), 괄호 메모("(공평)"), "~을/~와" 접두 기호, 띄어쓰기, 2글자 이상 명사+"하다" 어미를 허용합니다.
+ * @param {string} userInput - 학생의 한국어 입력 문자열
+ * @param {string} expectedKorean - 정답 한국어 뜻 문자열
+ * @returns {{
+ *   isCorrect: boolean,
+ *   isBlank: boolean,
+ *   normalizedInput: string,
+ *   acceptedAnswers: string[]
+ * }} 채점 결과
+ */
+export function gradeKoreanAnswer(userInput, expectedKorean) {
+  if (typeof userInput !== "string") {
+    throw new TypeError("userInput은 문자열이어야 합니다.");
+  }
+  if (typeof expectedKorean !== "string" || expectedKorean.trim() === "") {
+    throw new TypeError("expectedKorean은 비어 있지 않은 문자열이어야 합니다.");
+  }
+
+  const inputVariants = buildKoreanVariantsForSegment(userInput);
+  const normalizedInput = inputVariants[0] ?? "";
+  const acceptedAnswers = buildAcceptedKoreanVariants(expectedKorean);
+
+  if (inputVariants.length === 0) {
+    return {
+      isCorrect: false,
+      isBlank: true,
+      normalizedInput: "",
+      acceptedAnswers,
+    };
+  }
+
+  const isCorrect = inputVariants.some((variant) =>
+    acceptedAnswers.includes(variant)
+  );
+
+  return {
+    isCorrect,
+    isBlank: false,
+    normalizedInput,
+    acceptedAnswers,
+  };
+}
+
+/**
+ * 퀴즈 또는 플래시카드 정오답 결과를 바탕으로 새 WordProgress 객체를 반환합니다.
+ * @param {import("../models/types.js").WordProgress | null | undefined} currentProgress - 기존 진도 (없으면 초기화)
+ * @param {string} itemId - 단어 ID
+ * @param {boolean} isCorrect - 정답/숙지 여부
+ * @param {string} [studiedAtIso] - 학습 시각 ISO 문자열
+ * @returns {import("../models/types.js").WordProgress} 갱신된 새 WordProgress 객체
+ */
+export function applyAnswerToProgress(
+  currentProgress,
+  itemId,
+  isCorrect,
+  studiedAtIso = new Date().toISOString()
+) {
+  const base = currentProgress
+    ? { ...currentProgress }
+    : createWordProgress(itemId);
+
+  if (typeof isCorrect !== "boolean") {
+    throw new TypeError("isCorrect는 boolean이어야 합니다.");
+  }
+
+  return {
+    itemId: base.itemId,
+    wrongCount: isCorrect ? base.wrongCount : base.wrongCount + 1,
+    correctCount: isCorrect ? base.correctCount + 1 : base.correctCount,
+    streak: isCorrect ? base.streak + 1 : 0,
+    lastStudiedAt: studiedAtIso,
+  };
+}

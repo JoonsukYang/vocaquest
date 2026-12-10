@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VocaQuest 단위 테스트 러너</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      max-width: 860px;
+      margin: 24px auto;
+      padding: 0 16px;
+      background: #f8fafc;
+      color: #0f172a;
+    }
+    .summary {
+      padding: 16px 20px;
+      border-radius: 12px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      margin-bottom: 16px;
+      font-weight: 700;
+    }
+    .summary.pass {
+      border-color: #86efac;
+      background: #f0fdf4;
+      color: #166534;
+    }
+    .summary.fail {
+      border-color: #fca5a5;
+      background: #fef2f2;
+      color: #991b1b;
+    }
+    .case-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .case-item {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 12px 16px;
+    }
+    .case-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .badge.pass {
+      background: #dcfce7;
+      color: #166534;
+    }
+    .badge.fail {
+      background: #fee2e2;
+      color: #991b1b;
+    }
+    pre {
+      margin: 8px 0 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: #1e293b;
+      color: #f8fafc;
+      overflow-x: auto;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <h1>VocaQuest 단위 테스트 결과</h1>
+  <div id="summary" class="summary">테스트 실행 중...</div>
+  <ul id="case-list" class="case-list"></ul>
+
+  <script type="module">
+    import { TestRunner } from "./assert.js";
+    import { registerAuthAndSpeechTests } from "./authAndSpeech.test.js";
+    import { registerCsvImporterTests } from "./csvImporter.test.js";
+    import { registerDbTests } from "./db.test.js";
+    import { registerHiddenMenuTests } from "./hiddenMenu.test.js";
+    import { registerStageEngineTests } from "./stageEngine.test.js";
+    import { registerTypesTests } from "./types.test.js";
+    import { registerUiFlowTests } from "./uiFlow.test.js";
+
+    const summaryEl = document.getElementById("summary");
+    const caseListEl = document.getElementById("case-list");
+
+    /**
+     * 전체 테스트 스위트를 실행하고 결과를 DOM에 출력합니다.
+     * @returns {Promise<void>}
+     */
+    async function runTests() {
+      const runner = new TestRunner();
+      registerTypesTests(runner);
+      registerCsvImporterTests(runner);
+      registerStageEngineTests(runner);
+      registerDbTests(runner);
+      registerAuthAndSpeechTests(runner);
+      registerUiFlowTests(runner);
+      registerHiddenMenuTests(runner);
+
+      const { passedCount, failedCount, results } = await runner.runAll();
+
+      summaryEl.textContent =
+        `총 ${results.length}건 중 ${passedCount}건 성공 / ${failedCount}건 실패`;
+      summaryEl.className = `summary ${failedCount === 0 ? "pass" : "fail"}`;
+
+      caseListEl.innerHTML = "";
+      for (const result of results) {
+        const li = document.createElement("li");
+        li.className = "case-item";
+
+        const header = document.createElement("div");
+        header.className = "case-header";
+
+        const title = document.createElement("span");
+        title.textContent = `${result.name} (${result.durationMs}ms)`;
+
+        const badge = document.createElement("span");
+        badge.className = `badge ${result.passed ? "pass" : "fail"}`;
+        badge.textContent = result.passed ? "PASS" : "FAIL";
+
+        header.append(title, badge);
+        li.appendChild(header);
+
+        if (!result.passed && result.error) {
+          const pre = document.createElement("pre");
+          pre.textContent = result.error.stack || result.error.message;
+          li.appendChild(pre);
+        }
+
+        caseListEl.appendChild(li);
+      }
+    }
+
+    runTests().catch((error) => {
+      console.error("[TestRunner Fatal Error]", error);
+      summaryEl.textContent = `테스트 로더 실행 실패: ${error.message}`;
+      summaryEl.className = "summary fail";
+    });
+  </script>
+</body>
+</html>

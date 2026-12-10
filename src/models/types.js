@@ -1,0 +1,367 @@
+/**
+ * @typedef {"word" | "idiom"} ItemType
+ */
+
+/**
+ * @typedef {"mixed" | "ko_to_en" | "en_to_ko"} QuizDirectionMode
+ */
+
+/**
+ * @typedef {"ko_to_en" | "en_to_ko"} QuestionDirection
+ */
+
+/**
+ * @typedef {Object} VocabularyItem
+ * @property {string} id - 고유 식별자
+ * @property {number} dayNumber - 교재 Day 번호 (1 이상 정수)
+ * @property {ItemType} itemType - 항목 유형 ("word" | "idiom")
+ * @property {string} english - 영어 단어 또는 관용구
+ * @property {string} korean - 한국어 뜻
+ * @property {string} phonetic - 발음 기호 (선택, 빈 문자열 가능)
+ * @property {string} exampleEn - 영어 예문 (선택, 빈 문자열 가능)
+ * @property {string} exampleKo - 한국어 예문 해석 (선택, 빈 문자열 가능)
+ */
+
+/**
+ * @typedef {Object} StageRecord
+ * @property {number} stageNumber - 스테이지 번호 (1부터 시작)
+ * @property {number} dayNumber - 소속 Day 번호
+ * @property {number} stageIndexInDay - Day 내부 순번 (1, 2, 3...)
+ * @property {string[]} itemIds - 해당 스테이지에 배정된 VocabularyItem ID 배열
+ * @property {boolean} isUnlocked - 해금 여부
+ * @property {boolean} isFlashcardCompleted - 플래시카드 10개 숙지 완료 여부
+ * @property {boolean} isFirstQuizPassed - 1차 퀴즈 통과 여부
+ * @property {boolean} isCleared - 스테이지 최종 통과(누적 포함) 여부
+ * @property {number} bestFirstRate - 1차 퀴즈 최고 정답률 (0~100)
+ * @property {number} bestCumulativeRate - 누적 퀴즈 최고 정답률 (0~100)
+ * @property {number} stars - 획득 별점 (0~3)
+ */
+
+/**
+ * @typedef {Object} WordProgress
+ * @property {string} itemId - VocabularyItem ID
+ * @property {number} wrongCount - 누적 오답 횟수
+ * @property {number} correctCount - 누적 정답 횟수
+ * @property {number} streak - 연속 정답 횟수
+ * @property {string | null} lastStudiedAt - 마지막 학습 시각 (ISO 8601 문자열)
+ */
+
+/**
+ * @typedef {Object} AppSettings
+ * @property {string} id - 설정 레코드 고정 키 ("global")
+ * @property {boolean} requireFlashcardBeforeQuiz - 1차 퀴즈 해금 시 플래시카드 완료 필수 여부
+ * @property {number} firstQuizPassPercent - 1차 퀴즈 통과 기준 정답률 (1~100)
+ * @property {number} cumulativeQuizPassPercent - 누적 퀴즈 통과 기준 정답률 (1~100)
+ * @property {number} cumulativeQuestionCount - 누적 퀴즈 출제 문항 수 (1~50)
+ * @property {number} wrongWeightMultiplier - 오답 가중치 배수 (0~10)
+ * @property {QuizDirectionMode} quizDirection - 퀴즈 출제 방향 ("mixed" | "ko_to_en" | "en_to_ko")
+ * @property {number} ttsRate - 영어 발음 재생 속도 (0.5~1.5)
+ * @property {string | null} hiddenPinHash - 히든 메뉴 PIN SHA-256 해시 (미설정 시 null)
+ * @property {string | null} hiddenPinSalt - 히든 메뉴 PIN 솔트 (미설정 시 null)
+ */
+
+/**
+ * @typedef {Object} QuizQuestion
+ * @property {string} itemId - 출제 대상 VocabularyItem ID
+ * @property {QuestionDirection} direction - 문항 출제 방향 ("ko_to_en" | "en_to_ko")
+ * @property {string} promptKorean - 한국어 뜻
+ * @property {string} expectedEnglish - 영어 단어/관용구
+ * @property {ItemType} itemType - 항목 유형 ("word" | "idiom")
+ * @property {string} phonetic - 발음 기호
+ * @property {string} exampleEn - 참고 예문
+ * @property {boolean} isCumulative - 누적 퀴즈 문항 여부
+ */
+
+/**
+ * @typedef {Object} ImportRowError
+ * @property {number} lineNumber - 오류가 발생한 CSV 행 번호 (1부터 시작)
+ * @property {string} rawLine - 원본 행 문자열
+ * @property {string} reason - 오류 사유
+ */
+
+/**
+ * @typedef {Object} ImportReport
+ * @property {VocabularyItem[]} items - 파싱에 성공한 단어 목록
+ * @property {StageRecord[]} stages - Day별 분할 생성된 스테이지 목록
+ * @property {ImportRowError[]} errors - 행 단위 오류 목록
+ * @property {string[]} warnings - 비율 불균형 등 비차단 경고 목록
+ */
+
+const VALID_QUIZ_DIRECTIONS = ["mixed", "ko_to_en", "en_to_ko"];
+
+/**
+ * 암호학적으로 안전한 UUID v4 문자열을 생성합니다.
+ * HTTP(LAN IP) 환경에서도 동작하도록 crypto.getRandomValues 폴백을 지원합니다.
+ * @returns {string} UUID v4 문자열
+ * @throws {Error} Web Crypto API를 사용할 수 없는 환경일 때 예외 발생
+ */
+export function generateId() {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj) {
+    throw new Error("Web Crypto API를 사용할 수 없는 환경입니다.");
+  }
+
+  if (typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+
+  if (typeof cryptoObj.getRandomValues !== "function") {
+    throw new Error("안전한 난수 생성기(getRandomValues)를 사용할 수 없습니다.");
+  }
+
+  const bytes = new Uint8Array(16);
+  cryptoObj.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20, 32),
+  ].join("-");
+}
+
+/**
+ * 단어/관용구 도메인 객체를 생성하고 필수 필드를 검증합니다.
+ * @param {Object} params - 생성 입력 파라미터
+ * @param {string} [params.id] - 미지정 시 자동 생성
+ * @param {number} params.dayNumber - 1 이상의 정수 Day 번호
+ * @param {ItemType} params.itemType - "word" 또는 "idiom"
+ * @param {string} params.english - 영단어 또는 관용구
+ * @param {string} params.korean - 한국어 뜻
+ * @param {string} [params.phonetic] - 발음 기호
+ * @param {string} [params.exampleEn] - 영어 예문
+ * @param {string} [params.exampleKo] - 한국어 예문
+ * @returns {VocabularyItem} 검증된 VocabularyItem 객체
+ * @throws {TypeError | RangeError} 입력 타입이나 값이 유효하지 않을 때 발생
+ */
+export function createVocabularyItem(params) {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("VocabularyItem 생성 파라미터가 객체여야 합니다.");
+  }
+
+  const {
+    id = generateId(),
+    dayNumber,
+    itemType,
+    english,
+    korean,
+    phonetic = "",
+    exampleEn = "",
+    exampleKo = "",
+  } = params;
+
+  if (typeof id !== "string" || id.trim() === "") {
+    throw new TypeError("id는 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (!Number.isInteger(dayNumber) || dayNumber < 1) {
+    throw new RangeError("dayNumber는 1 이상의 정수여야 합니다.");
+  }
+  if (itemType !== "word" && itemType !== "idiom") {
+    throw new TypeError('itemType은 "word" 또는 "idiom"이어야 합니다.');
+  }
+  if (typeof english !== "string" || english.trim() === "") {
+    throw new TypeError("english는 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (typeof korean !== "string" || korean.trim() === "") {
+    throw new TypeError("korean은 비어 있지 않은 문자열이어야 합니다.");
+  }
+
+  return {
+    id: id.trim(),
+    dayNumber,
+    itemType,
+    english: english.trim(),
+    korean: korean.trim(),
+    phonetic: typeof phonetic === "string" ? phonetic.trim() : "",
+    exampleEn: typeof exampleEn === "string" ? exampleEn.trim() : "",
+    exampleKo: typeof exampleKo === "string" ? exampleKo.trim() : "",
+  };
+}
+
+/**
+ * 스테이지 레코드를 생성하고 유효성을 검증합니다.
+ * @param {Object} params - 생성 입력 파라미터
+ * @param {number} params.stageNumber - 1 이상의 스테이지 번호
+ * @param {number} params.dayNumber - 1 이상의 Day 번호
+ * @param {number} params.stageIndexInDay - Day 내부 순번 (1 이상)
+ * @param {string[]} params.itemIds - 배정된 항목 ID 배열
+ * @param {boolean} [params.isUnlocked] - 해금 여부 (기본값: stageNumber === 1)
+ * @returns {StageRecord} 검증된 StageRecord 객체
+ * @throws {TypeError | RangeError} 입력이 유효하지 않을 때 발생
+ */
+export function createStageRecord(params) {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("StageRecord 생성 파라미터가 객체여야 합니다.");
+  }
+
+  const {
+    stageNumber,
+    dayNumber,
+    stageIndexInDay,
+    itemIds,
+    isUnlocked = stageNumber === 1,
+  } = params;
+
+  if (!Number.isInteger(stageNumber) || stageNumber < 1) {
+    throw new RangeError("stageNumber는 1 이상의 정수여야 합니다.");
+  }
+  if (!Number.isInteger(dayNumber) || dayNumber < 1) {
+    throw new RangeError("dayNumber는 1 이상의 정수여야 합니다.");
+  }
+  if (!Number.isInteger(stageIndexInDay) || stageIndexInDay < 1) {
+    throw new RangeError("stageIndexInDay는 1 이상의 정수여야 합니다.");
+  }
+  if (
+    !Array.isArray(itemIds) ||
+    itemIds.length === 0 ||
+    itemIds.some((id) => typeof id !== "string" || id.trim() === "")
+  ) {
+    throw new TypeError("itemIds는 최소 1개 이상의 유효한 문자열 ID 배열이어야 합니다.");
+  }
+  if (typeof isUnlocked !== "boolean") {
+    throw new TypeError("isUnlocked는 boolean이어야 합니다.");
+  }
+
+  return {
+    stageNumber,
+    dayNumber,
+    stageIndexInDay,
+    itemIds: [...itemIds],
+    isUnlocked,
+    isFlashcardCompleted: false,
+    isFirstQuizPassed: false,
+    isCleared: false,
+    bestFirstRate: 0,
+    bestCumulativeRate: 0,
+    stars: 0,
+  };
+}
+
+/**
+ * 단어별 학습 진도 초기 레코드를 생성합니다.
+ * @param {string} itemId - VocabularyItem ID
+ * @returns {WordProgress} 초기화된 WordProgress 객체
+ * @throws {TypeError} itemId가 비어 있을 때 발생
+ */
+export function createWordProgress(itemId) {
+  if (typeof itemId !== "string" || itemId.trim() === "") {
+    throw new TypeError("itemId는 비어 있지 않은 문자열이어야 합니다.");
+  }
+
+  return {
+    itemId: itemId.trim(),
+    wrongCount: 0,
+    correctCount: 0,
+    streak: 0,
+    lastStudiedAt: null,
+  };
+}
+
+/**
+ * 앱 전역 설정 객체의 유효성을 검증합니다.
+ * @param {AppSettings} settings - 검증할 설정 객체
+ * @returns {AppSettings} 검증을 통과한 설정 객체
+ * @throws {TypeError | RangeError} 설정 타입이나 허용 범위를 벗어날 때 발생
+ */
+export function validateAppSettings(settings) {
+  if (!settings || typeof settings !== "object") {
+    throw new TypeError("settings는 객체여야 합니다.");
+  }
+
+  if (typeof settings.id !== "string" || settings.id.trim() === "") {
+    throw new TypeError("settings.id는 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (typeof settings.requireFlashcardBeforeQuiz !== "boolean") {
+    throw new TypeError("requireFlashcardBeforeQuiz는 boolean이어야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.firstQuizPassPercent) ||
+    settings.firstQuizPassPercent < 1 ||
+    settings.firstQuizPassPercent > 100
+  ) {
+    throw new RangeError("firstQuizPassPercent는 1~100 사이의 정수여야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.cumulativeQuizPassPercent) ||
+    settings.cumulativeQuizPassPercent < 1 ||
+    settings.cumulativeQuizPassPercent > 100
+  ) {
+    throw new RangeError("cumulativeQuizPassPercent는 1~100 사이의 정수여야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.cumulativeQuestionCount) ||
+    settings.cumulativeQuestionCount < 1 ||
+    settings.cumulativeQuestionCount > 50
+  ) {
+    throw new RangeError("cumulativeQuestionCount는 1~50 사이의 정수여야 합니다.");
+  }
+  if (
+    typeof settings.wrongWeightMultiplier !== "number" ||
+    Number.isNaN(settings.wrongWeightMultiplier) ||
+    settings.wrongWeightMultiplier < 0 ||
+    settings.wrongWeightMultiplier > 10
+  ) {
+    throw new RangeError("wrongWeightMultiplier는 0~10 사이의 숫자여야 합니다.");
+  }
+  if (!VALID_QUIZ_DIRECTIONS.includes(settings.quizDirection)) {
+    throw new TypeError(
+      'quizDirection은 "mixed", "ko_to_en", "en_to_ko" 중 하나여야 합니다.'
+    );
+  }
+  if (
+    typeof settings.ttsRate !== "number" ||
+    Number.isNaN(settings.ttsRate) ||
+    settings.ttsRate < 0.5 ||
+    settings.ttsRate > 1.5
+  ) {
+    throw new RangeError("ttsRate는 0.5~1.5 사이의 숫자여야 합니다.");
+  }
+  if (
+    settings.hiddenPinHash !== null &&
+    typeof settings.hiddenPinHash !== "string"
+  ) {
+    throw new TypeError("hiddenPinHash는 문자열 또는 null이어야 합니다.");
+  }
+  if (
+    settings.hiddenPinSalt !== null &&
+    typeof settings.hiddenPinSalt !== "string"
+  ) {
+    throw new TypeError("hiddenPinSalt는 문자열 또는 null이어야 합니다.");
+  }
+
+  return { ...settings };
+}
+
+/**
+ * 기본 앱 설정 객체를 생성합니다.
+ * 보안상 PIN 해시와 솔트는 초기값 null로 두며, 하드코딩된 비밀번호를 포함하지 않습니다.
+ * @param {Partial<AppSettings>} [overrides] - 덮어쓸 설정 값
+ * @returns {AppSettings} 검증된 AppSettings 객체
+ * @throws {TypeError | RangeError} 덮어쓴 설정 값이 유효하지 않을 때 발생
+ */
+export function createDefaultSettings(overrides = {}) {
+  if (!overrides || typeof overrides !== "object") {
+    throw new TypeError("overrides는 객체여야 합니다.");
+  }
+
+  /** @type {AppSettings} */
+  const baseSettings = {
+    id: "global",
+    requireFlashcardBeforeQuiz: true,
+    firstQuizPassPercent: 80,
+    cumulativeQuizPassPercent: 80,
+    cumulativeQuestionCount: 10,
+    wrongWeightMultiplier: 2.5,
+    quizDirection: "mixed",
+    ttsRate: 0.95,
+    hiddenPinHash: null,
+    hiddenPinSalt: null,
+  };
+
+  return validateAppSettings({ ...baseSettings, ...overrides });
+}
+

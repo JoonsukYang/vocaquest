@@ -1,0 +1,797 @@
+import {
+  createDefaultSettings,
+  createVocabularyItem,
+  validateAppSettings,
+} from "../models/types.js";
+
+const DEFAULT_DB_NAME = "vocaquest_db";
+const DB_VERSION = 1;
+const BACKUP_SCHEMA_VERSION = 1;
+
+const STORES = {
+  VOCABULARY: "vocabulary_items",
+  STAGES: "stages",
+  PROGRESS: "word_progress",
+  SETTINGS: "app_settings",
+};
+
+/**
+ * IDBRequest를 Promise로 변환합니다. 오류 발생 시 원인을 담아 reject합니다.
+ * @template T
+ * @param {IDBRequest<T>} request - IndexedDB 요청 객체
+ * @param {string} context - 오류 발생 시 표시할 작업명
+ * @returns {Promise<T>} 요청 결과
+ */
+function requestToPromise(request, context) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => {
+      const reason = request.error?.message ?? "알 수 없는 IndexedDB 오류";
+      reject(new Error(`${context} 실패: ${reason}`));
+    };
+  });
+}
+
+/**
+ * IDBTransaction의 완료 또는 실패/중단을 Promise로 대기합니다.
+ * @param {IDBTransaction} tx - IndexedDB 트랜잭션 객체
+ * @param {string} context - 오류 발생 시 표시할 작업명
+ * @returns {Promise<void>} 트랜잭션 커밋 완료 Promise
+ */
+function waitForTransaction(tx, context) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => {
+      const reason = tx.error?.message ?? "트랜잭션 오류";
+      reject(new Error(`${context} 트랜잭션 실패: ${reason}`));
+    };
+    tx.onabort = () => {
+      const reason = tx.error?.message ?? "트랜잭션이 중단되었습니다";
+      reject(new Error(`${context} 트랜잭션 중단: ${reason}`));
+    };
+  });
+}
+
+/**
+ * 브라우저에 영구 스토리지(Eviction 방지) 권한을 요청합니다.
+ * 지원하지 않는 환경이거나 오류 시 예외를 삼키지 않고 상태를 반환합니다.
+ * @returns {Promise<{ supported: boolean, persisted: boolean, message: string }>} 요청 결과
+ */
+export async function requestPersistentStorage() {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.storage ||
+    typeof navigator.storage.persist !== "function"
+  ) {
+    return {
+      supported: false,
+      persisted: false,
+      message: "이 브라우저는 영구 스토리지 API(navigator.storage.persist)를 지원하지 않습니다.",
+    };
+  }
+
+  try {
+    const persisted = await navigator.storage.persist();
+    return {
+      supported: true,
+      persisted,
+      message: persisted
+        ? "브라우저 영구 스토리지 보존이 활성화되었습니다."
+        : "브라우저가 자동 영구 보존을 거부했습니다. 주기적으로 JSON 백업을 권장합니다.",
+    };
+  } catch (error) {
+    console.warn("[PersistentStorage Warning]", error);
+    return {
+      supported: true,
+      persisted: false,
+      message: `영구 스토리지 요청 중 오류가 발생했습니다: ${error.message}`,
+    };
+  }
+}
+
+/**
+ * 지정된 이름의 IndexedDB 데이터베이스를 삭제합니다. (테스트 격리 또는 전체 초기화용)
+ * @param {string} [dbName] - 삭제할 데이터베이스 이름
+ * @returns {Promise<void>} 삭제 완료 Promise
+ * @throws {Error} IndexedDB를 지원하지 않거나 다른 탭에 의해 차단될 때 발생
+ */
+export function deleteIndexedDb(dbName = DEFAULT_DB_NAME) {
+  if (typeof indexedDB === "undefined") {
+    return Promise.reject(
+      new Error("이 환경은 IndexedDB를 지원하지 않습니다.")
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.deleteDatabase(dbName);
+    req.onsuccess = () => resolve();
+    req.onerror = () => {
+      const reason = req.error?.message ?? "DB 삭제 실패";
+      reject(new Error(`IndexedDB(${dbName}) 삭제 실패: ${reason}`));
+    };
+    req.onblocked = () => {
+      reject(
+        new Error(
+          `IndexedDB(${dbName})가 다른 탭이나 열린 연결에 의해 잠겨 있어 삭제할 수 없습니다.`
+        )
+      );
+    };
+  });
+}
+
+/**
+ * 백업 JSON 내 스테이지 레코드를 엄격하게 검증하고 방어적으로 복사합니다.
+ * @param {unknown} raw - 검증할 스테이지 객체
+ * @returns {import("../models/types.js").StageRecord} 검증된 스테이지 객체
+ * @throws {TypeError | RangeError} 스키마가 유효하지 않을 때 발생
+ */
+function validateStageRecord(raw) {
+  if (!raw || typeof raw !== "object") {
+    throw new TypeError("백업 데이터의 stage 항목이 객체가 아닙니다.");
+  }
+  const s = /** @type {Record<string, unknown>} */ (raw);
+
+  if (!Number.isInteger(s.stageNumber) || s.stageNumber < 1) {
+    throw new RangeError("stage.stageNumber는 1 이상의 정수여야 합니다.");
+  }
+  if (!Number.isInteger(s.dayNumber) || s.dayNumber < 1) {
+    throw new RangeError("stage.dayNumber는 1 이상의 정수여야 합니다.");
+  }
+  if (!Number.isInteger(s.stageIndexInDay) || s.stageIndexInDay < 1) {
+    throw new RangeError("stage.stageIndexInDay는 1 이상의 정수여야 합니다.");
+  }
+  if (
+    !Array.isArray(s.itemIds) ||
+    s.itemIds.length === 0 ||
+    s.itemIds.some((id) => typeof id !== "string" || id.trim() === "")
+  ) {
+    throw new TypeError("stage.itemIds가 유효하지 않습니다.");
+  }
+
+  const boolFields = [
+    "isUnlocked",
+    "isFlashcardCompleted",
+    "isFirstQuizPassed",
+    "isCleared",
+  ];
+  for (const field of boolFields) {
+    if (typeof s[field] !== "boolean") {
+      throw new TypeError(`stage.${field}는 boolean이어야 합니다.`);
+    }
+  }
+
+  const numberFields = ["bestFirstRate", "bestCumulativeRate", "stars"];
+  for (const field of numberFields) {
+    if (typeof s[field] !== "number" || Number.isNaN(s[field]) || s[field] < 0) {
+      throw new RangeError(`stage.${field}는 0 이상의 숫자여야 합니다.`);
+    }
+  }
+
+  return {
+    stageNumber: s.stageNumber,
+    dayNumber: s.dayNumber,
+    stageIndexInDay: s.stageIndexInDay,
+    itemIds: [...s.itemIds],
+    isUnlocked: s.isUnlocked,
+    isFlashcardCompleted: s.isFlashcardCompleted,
+    isFirstQuizPassed: s.isFirstQuizPassed,
+    isCleared: s.isCleared,
+    bestFirstRate: s.bestFirstRate,
+    bestCumulativeRate: s.bestCumulativeRate,
+    stars: s.stars,
+  };
+}
+
+/**
+ * 백업 JSON 내 단어 진도 레코드를 검증하고 방어적으로 복사합니다.
+ * @param {unknown} raw - 검증할 진도 객체
+ * @returns {import("../models/types.js").WordProgress} 검증된 WordProgress 객체
+ * @throws {TypeError | RangeError} 스키마가 유효하지 않을 때 발생
+ */
+function validateWordProgress(raw) {
+  if (!raw || typeof raw !== "object") {
+    throw new TypeError("백업 데이터의 wordProgress 항목이 객체가 아닙니다.");
+  }
+  const p = /** @type {Record<string, unknown>} */ (raw);
+
+  if (typeof p.itemId !== "string" || p.itemId.trim() === "") {
+    throw new TypeError("wordProgress.itemId는 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (!Number.isInteger(p.wrongCount) || p.wrongCount < 0) {
+    throw new RangeError("wordProgress.wrongCount는 0 이상의 정수여야 합니다.");
+  }
+  if (!Number.isInteger(p.correctCount) || p.correctCount < 0) {
+    throw new RangeError("wordProgress.correctCount는 0 이상의 정수여야 합니다.");
+  }
+  if (!Number.isInteger(p.streak) || p.streak < 0) {
+    throw new RangeError("wordProgress.streak는 0 이상의 정수여야 합니다.");
+  }
+  if (p.lastStudiedAt !== null && typeof p.lastStudiedAt !== "string") {
+    throw new TypeError("wordProgress.lastStudiedAt는 문자열 또는 null이어야 합니다.");
+  }
+
+  return {
+    itemId: p.itemId,
+    wrongCount: p.wrongCount,
+    correctCount: p.correctCount,
+    streak: p.streak,
+    lastStudiedAt: p.lastStudiedAt,
+  };
+}
+
+/**
+ * IndexedDB 기반 영속성 저장소 클래스입니다.
+ */
+export class VocaRepository {
+  /**
+   * 저장소 인스턴스를 생성합니다.
+   * @param {string} [dbName] - 사용할 IndexedDB 이름 (기본값: "vocaquest_db")
+   */
+  constructor(dbName = DEFAULT_DB_NAME) {
+    if (typeof dbName !== "string" || dbName.trim() === "") {
+      throw new TypeError("dbName은 비어 있지 않은 문자열이어야 합니다.");
+    }
+    this.dbName = dbName.trim();
+    /** @type {IDBDatabase | null} */
+    this.db = null;
+  }
+
+  /**
+   * IndexedDB 연결을 열고 필요한 스키마를 초기화합니다.
+   * @returns {Promise<IDBDatabase>} 열린 IDBDatabase 인스턴스
+   * @throws {Error} IndexedDB를 사용할 수 없거나 열기 실패 시 발생
+   */
+  open() {
+    if (this.db) {
+      return Promise.resolve(this.db);
+    }
+    if (typeof indexedDB === "undefined") {
+      return Promise.reject(
+        new Error("이 환경은 IndexedDB를 지원하지 않습니다.")
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(this.dbName, DB_VERSION);
+
+      request.onupgradeneeded = () => {
+        const db = request.result;
+
+        if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
+          const vocabStore = db.createObjectStore(STORES.VOCABULARY, {
+            keyPath: "id",
+          });
+          vocabStore.createIndex("by_day", "dayNumber", { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains(STORES.STAGES)) {
+          const stageStore = db.createObjectStore(STORES.STAGES, {
+            keyPath: "stageNumber",
+          });
+          stageStore.createIndex("by_day", "dayNumber", { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
+          db.createObjectStore(STORES.PROGRESS, { keyPath: "itemId" });
+        }
+
+        if (!db.objectStoreNames.contains(STORES.SETTINGS)) {
+          db.createObjectStore(STORES.SETTINGS, { keyPath: "id" });
+        }
+      };
+
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          if (this.db === db) {
+            this.db = null;
+          }
+        };
+        this.db = db;
+        resolve(db);
+      };
+
+      request.onerror = () => {
+        const reason = request.error?.message ?? "DB 열기 실패";
+        reject(new Error(`IndexedDB(${this.dbName}) 열기 실패: ${reason}`));
+      };
+
+      request.onblocked = () => {
+        reject(
+          new Error(
+            `IndexedDB(${this.dbName}) 업그레이드가 다른 열린 탭에 의해 차단되었습니다.`
+          )
+        );
+      };
+    });
+  }
+
+  /**
+   * 열린 IndexedDB 연결을 닫습니다.
+   * @returns {void}
+   */
+  close() {
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  /**
+   * 연결된 IDBDatabase를 확보합니다.
+   * @returns {Promise<IDBDatabase>} 열린 DB 객체
+   */
+  async ensureOpen() {
+    return this.open();
+  }
+
+  /**
+   * 저장된 앱 설정을 불러옵니다. 저장된 값이 없으면 기본값을 저장해 반환합니다.
+   * @returns {Promise<import("../models/types.js").AppSettings>} 앱 설정 객체
+   */
+  async getSettings() {
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.SETTINGS], "readonly");
+    const store = tx.objectStore(STORES.SETTINGS);
+    const stored = await requestToPromise(store.get("global"), "설정 조회");
+    await waitForTransaction(tx, "설정 조회");
+
+    if (!stored) {
+      const defaults = createDefaultSettings();
+      return this.saveSettings(defaults);
+    }
+
+    return createDefaultSettings(stored);
+  }
+
+  /**
+   * 앱 설정을 검증한 뒤 저장합니다.
+   * @param {import("../models/types.js").AppSettings} settings - 저장할 설정
+   * @returns {Promise<import("../models/types.js").AppSettings>} 저장된 설정 객체
+   */
+  async saveSettings(settings) {
+    const validated = validateAppSettings(settings);
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.SETTINGS], "readwrite");
+    const store = tx.objectStore(STORES.SETTINGS);
+    store.put(validated);
+    await waitForTransaction(tx, "설정 저장");
+    return validated;
+  }
+
+  /**
+   * 전체 단어 목록을 조회합니다.
+   * @returns {Promise<import("../models/types.js").VocabularyItem[]>} 단어 배열
+   */
+  async getAllVocabularyItems() {
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.VOCABULARY], "readonly");
+    const store = tx.objectStore(STORES.VOCABULARY);
+    const items = await requestToPromise(store.getAll(), "단어 목록 조회");
+    await waitForTransaction(tx, "단어 목록 조회");
+    return items;
+  }
+
+  /**
+   * 특정 Day에 속한 단어 목록을 조회합니다.
+   * @param {number} dayNumber - Day 번호 (1 이상 정수)
+   * @returns {Promise<import("../models/types.js").VocabularyItem[]>} 해당 Day 단어 배열
+   * @throws {RangeError} dayNumber가 1 미만일 때 발생
+   */
+  async getItemsByDay(dayNumber) {
+    if (!Number.isInteger(dayNumber) || dayNumber < 1) {
+      throw new RangeError("dayNumber는 1 이상의 정수여야 합니다.");
+    }
+
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.VOCABULARY], "readonly");
+    const index = tx.objectStore(STORES.VOCABULARY).index("by_day");
+    const items = await requestToPromise(
+      index.getAll(IDBKeyRange.only(dayNumber)),
+      `Day#${dayNumber} 단어 조회`
+    );
+    await waitForTransaction(tx, `Day#${dayNumber} 단어 조회`);
+    return items;
+  }
+
+  /**
+   * 전체 스테이지를 stageNumber 오름차순으로 조회합니다.
+   * @returns {Promise<import("../models/types.js").StageRecord[]>} 정렬된 스테이지 배열
+   */
+  async getAllStages() {
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.STAGES], "readonly");
+    const store = tx.objectStore(STORES.STAGES);
+    const stages = await requestToPromise(store.getAll(), "스테이지 조회");
+    await waitForTransaction(tx, "스테이지 조회");
+    return stages.sort((a, b) => a.stageNumber - b.stageNumber);
+  }
+
+  /**
+   * 단일 스테이지 레코드를 조회합니다.
+   * @param {number} stageNumber - 스테이지 번호 (1 이상 정수)
+   * @returns {Promise<import("../models/types.js").StageRecord | null>} 스테이지 객체 또는 null
+   * @throws {RangeError} stageNumber가 유효하지 않을 때 발생
+   */
+  async getStage(stageNumber) {
+    if (!Number.isInteger(stageNumber) || stageNumber < 1) {
+      throw new RangeError("stageNumber는 1 이상의 정수여야 합니다.");
+    }
+
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.STAGES], "readonly");
+    const store = tx.objectStore(STORES.STAGES);
+    const stage = await requestToPromise(
+      store.get(stageNumber),
+      `Stage ${stageNumber} 조회`
+    );
+    await waitForTransaction(tx, `Stage ${stageNumber} 조회`);
+    return stage ?? null;
+  }
+
+  /**
+   * 스테이지 상태를 저장하고, 클리어 조건 충족 시 다음 스테이지를 단일 트랜잭션으로 해금합니다.
+   * @param {import("../models/types.js").StageRecord} updatedStage - 갱신할 스테이지
+   * @param {boolean} shouldUnlockNext - 다음 스테이지 해금 여부
+   * @returns {Promise<{
+   *   savedStage: import("../models/types.js").StageRecord,
+   *   unlockedNextStage: import("../models/types.js").StageRecord | null
+   * }>} 저장 결과
+   */
+  async saveStageAndUnlockNext(updatedStage, shouldUnlockNext) {
+    const validatedStage = validateStageRecord(updatedStage);
+    const db = await this.ensureOpen();
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORES.STAGES], "readwrite");
+      const store = tx.objectStore(STORES.STAGES);
+
+      /** @type {import("../models/types.js").StageRecord | null} */
+      let unlockedNextStage = null;
+
+      tx.oncomplete = () =>
+        resolve({
+          savedStage: validatedStage,
+          unlockedNextStage,
+        });
+      tx.onerror = () => {
+        const reason = tx.error?.message ?? "트랜잭션 오류";
+        reject(new Error(`스테이지 저장 실패: ${reason}`));
+      };
+      tx.onabort = () => {
+        const reason = tx.error?.message ?? "트랜잭션 중단";
+        reject(new Error(`스테이지 저장 중단: ${reason}`));
+      };
+
+      store.put(validatedStage);
+
+      if (shouldUnlockNext) {
+        const nextReq = store.get(validatedStage.stageNumber + 1);
+        nextReq.onsuccess = () => {
+          const nextStage = nextReq.result;
+          if (nextStage && !nextStage.isUnlocked) {
+            const updatedNext = { ...nextStage, isUnlocked: true };
+            store.put(updatedNext);
+            unlockedNextStage = updatedNext;
+          }
+        };
+      }
+    });
+  }
+
+  /**
+   * 모든 단어의 학습 진도를 Map으로 조회합니다.
+   * @returns {Promise<Map<string, import("../models/types.js").WordProgress>>} itemId 기준 진도 Map
+   */
+  async getAllWordProgress() {
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.PROGRESS], "readonly");
+    const store = tx.objectStore(STORES.PROGRESS);
+    const rows = await requestToPromise(store.getAll(), "학습 진도 조회");
+    await waitForTransaction(tx, "학습 진도 조회");
+
+    /** @type {Map<string, import("../models/types.js").WordProgress>} */
+    const map = new Map();
+    for (const row of rows) {
+      map.set(row.itemId, row);
+    }
+    return map;
+  }
+
+  /**
+   * 특정 단어의 학습 진도를 조회합니다.
+   * @param {string} itemId - VocabularyItem ID
+   * @returns {Promise<import("../models/types.js").WordProgress | null>} 진도 객체 또는 null
+   */
+  async getWordProgress(itemId) {
+    if (typeof itemId !== "string" || itemId.trim() === "") {
+      throw new TypeError("itemId는 비어 있지 않은 문자열이어야 합니다.");
+    }
+
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.PROGRESS], "readonly");
+    const store = tx.objectStore(STORES.PROGRESS);
+    const row = await requestToPromise(store.get(itemId), "단일 진도 조회");
+    await waitForTransaction(tx, "단일 진도 조회");
+    return row ?? null;
+  }
+
+  /**
+   * 여러 단어의 학습 진도를 단일 트랜잭션으로 일괄 저장합니다.
+   * @param {import("../models/types.js").WordProgress[]} progressList - 저장할 진도 배열
+   * @returns {Promise<void>} 저장 완료 Promise
+   */
+  async saveWordProgressBatch(progressList) {
+    if (!Array.isArray(progressList)) {
+      throw new TypeError("progressList는 배열이어야 합니다.");
+    }
+
+    const validatedList = progressList.map((entry) =>
+      validateWordProgress(entry)
+    );
+    if (validatedList.length === 0) {
+      return;
+    }
+
+    const db = await this.ensureOpen();
+    const tx = db.transaction([STORES.PROGRESS], "readwrite");
+    const store = tx.objectStore(STORES.PROGRESS);
+    for (const progress of validatedList) {
+      store.put(progress);
+    }
+    await waitForTransaction(tx, "진도 일괄 저장");
+  }
+
+  /**
+   * 파싱된 단어와 스테이지를 DB에 적재합니다.
+   * - "merge_by_day": 새로 임포트한 Day만 갱신하고, 기존 다른 Day의 학습·스테이지 진도는 보존합니다.
+   * - "replace_all": 기존 단어·스테이지·진도를 모두 비우고 새 데이터로 교체합니다.
+   * @param {import("../models/types.js").VocabularyItem[]} items - 적재할 단어 배열
+   * @param {import("../models/types.js").StageRecord[]} stages - 적재할 스테이지 배열
+   * @param {Object} [options] - 적재 옵션
+   * @param {"merge_by_day" | "replace_all"} [options.mode] - 적재 모드 (기본값: "merge_by_day")
+   * @returns {Promise<{ totalItems: number, totalStages: number }>} 적재 후 전체 건수
+   * @throws {RangeError | TypeError} 입력 데이터가 비어 있거나 모드가 잘못되었을 때 발생
+   */
+  async importDeck(items, stages, options = {}) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new RangeError("적재할 단어(items)가 최소 1개 이상 필요합니다.");
+    }
+    if (!Array.isArray(stages) || stages.length === 0) {
+      throw new RangeError("적재할 스테이지(stages)가 최소 1개 이상 필요합니다.");
+    }
+
+    const mode = options.mode ?? "merge_by_day";
+    if (mode !== "merge_by_day" && mode !== "replace_all") {
+      throw new TypeError('mode는 "merge_by_day" 또는 "replace_all"이어야 합니다.');
+    }
+
+    const validatedItems = items.map((item) => createVocabularyItem(item));
+    const validatedNewStages = stages.map((stage) => validateStageRecord(stage));
+    const importedDays = new Set(validatedItems.map((item) => item.dayNumber));
+
+    let finalItems = validatedItems;
+    let combinedStages = validatedNewStages.map((stage) => ({
+      ...stage,
+      isImportedNew: true,
+    }));
+    /** @type {string[]} */
+    let obsoleteItemIds = [];
+
+    if (mode === "merge_by_day") {
+      const existingItems = await this.getAllVocabularyItems();
+      const existingStages = await this.getAllStages();
+
+      const keptItems = existingItems.filter(
+        (item) => !importedDays.has(item.dayNumber)
+      );
+      obsoleteItemIds = existingItems
+        .filter((item) => importedDays.has(item.dayNumber))
+        .map((item) => item.id);
+
+      const keptStages = existingStages
+        .filter((stage) => !importedDays.has(stage.dayNumber))
+        .map((stage) => ({ ...stage, isImportedNew: false }));
+
+      finalItems = [...keptItems, ...validatedItems];
+      combinedStages = [...keptStages, ...combinedStages];
+    }
+
+    combinedStages.sort(
+      (a, b) => a.dayNumber - b.dayNumber || a.stageIndexInDay - b.stageIndexInDay
+    );
+
+    /** @type {import("../models/types.js").StageRecord[]} */
+    const normalizedStages = [];
+    for (let idx = 0; idx < combinedStages.length; idx += 1) {
+      const current = combinedStages[idx];
+      const prevCleared = idx > 0 ? normalizedStages[idx - 1].isCleared : false;
+      const unlocked =
+        idx === 0
+          ? true
+          : current.isImportedNew
+            ? prevCleared
+            : current.isUnlocked || prevCleared;
+
+      normalizedStages.push({
+        stageNumber: idx + 1,
+        dayNumber: current.dayNumber,
+        stageIndexInDay: current.stageIndexInDay,
+        itemIds: [...current.itemIds],
+        isUnlocked: unlocked,
+        isFlashcardCompleted: current.isFlashcardCompleted,
+        isFirstQuizPassed: current.isFirstQuizPassed,
+        isCleared: current.isCleared,
+        bestFirstRate: current.bestFirstRate,
+        bestCumulativeRate: current.bestCumulativeRate,
+        stars: current.stars,
+      });
+    }
+
+    const db = await this.ensureOpen();
+    const tx = db.transaction(
+      [STORES.VOCABULARY, STORES.STAGES, STORES.PROGRESS],
+      "readwrite"
+    );
+
+    const vocabStore = tx.objectStore(STORES.VOCABULARY);
+    const stageStore = tx.objectStore(STORES.STAGES);
+    const progressStore = tx.objectStore(STORES.PROGRESS);
+
+    vocabStore.clear();
+    stageStore.clear();
+
+    if (mode === "replace_all") {
+      progressStore.clear();
+    } else {
+      for (const oldId of obsoleteItemIds) {
+        progressStore.delete(oldId);
+      }
+    }
+
+    for (const item of finalItems) {
+      vocabStore.put(item);
+    }
+    for (const stage of normalizedStages) {
+      stageStore.put(stage);
+    }
+
+    await waitForTransaction(tx, "단어장 및 스테이지 적재");
+    return {
+      totalItems: finalItems.length,
+      totalStages: normalizedStages.length,
+    };
+  }
+
+  /**
+   * 전체 데이터(단어, 스테이지, 진도, 설정)를 JSON 문자열로 내보냅니다.
+   * @returns {Promise<string>} JSON 직렬화된 백업 문자열
+   */
+  async exportBackupJson() {
+    const [vocabularyItems, stages, progressMap, settings] = await Promise.all([
+      this.getAllVocabularyItems(),
+      this.getAllStages(),
+      this.getAllWordProgress(),
+      this.getSettings(),
+    ]);
+
+    const payload = {
+      version: BACKUP_SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      vocabularyItems,
+      stages,
+      wordProgress: Array.from(progressMap.values()),
+      settings,
+    };
+
+    return JSON.stringify(payload, null, 2);
+  }
+
+  /**
+   * JSON 백업 문자열 또는 객체를 사전 검증한 뒤 전체 데이터를 원자적으로 복원합니다.
+   * 검증에 실패하면 기존 DB 데이터를 전혀 지우지 않고 예외를 발생시킵니다.
+   * @param {string | Record<string, unknown>} jsonInput - 백업 JSON 문자열 또는 파싱된 객체
+   * @returns {Promise<{ itemCount: number, stageCount: number, progressCount: number }>} 복원 건수
+   * @throws {SyntaxError | TypeError | RangeError} JSON 구문 또는 스키마가 유효하지 않을 때 발생
+   */
+  async importBackupJson(jsonInput) {
+    let parsed;
+    if (typeof jsonInput === "string") {
+      try {
+        parsed = JSON.parse(jsonInput);
+      } catch (err) {
+        throw new SyntaxError(
+          `백업 JSON 형식이 올바르지 않습니다: ${err.message}`
+        );
+      }
+    } else if (jsonInput && typeof jsonInput === "object") {
+      parsed = jsonInput;
+    } else {
+      throw new TypeError("백업 입력은 JSON 문자열 또는 객체여야 합니다.");
+    }
+
+    if (!parsed || typeof parsed !== "object") {
+      throw new TypeError("백업 데이터가 유효한 JSON 객체가 아닙니다.");
+    }
+    if (parsed.version !== BACKUP_SCHEMA_VERSION) {
+      throw new RangeError(
+        `지원하지 않는 백업 버전입니다: ${String(parsed.version)}`
+      );
+    }
+    if (!Array.isArray(parsed.vocabularyItems)) {
+      throw new TypeError("백업 데이터에 vocabularyItems 배열이 없습니다.");
+    }
+    if (!Array.isArray(parsed.stages)) {
+      throw new TypeError("백업 데이터에 stages 배열이 없습니다.");
+    }
+    if (!Array.isArray(parsed.wordProgress)) {
+      throw new TypeError("백업 데이터에 wordProgress 배열이 없습니다.");
+    }
+
+    const validatedItems = parsed.vocabularyItems.map((raw) =>
+      createVocabularyItem(raw)
+    );
+    const validatedStages = parsed.stages.map((raw) =>
+      validateStageRecord(raw)
+    );
+    const validatedProgress = parsed.wordProgress.map((raw) =>
+      validateWordProgress(raw)
+    );
+    const validatedSettings = parsed.settings
+      ? createDefaultSettings(parsed.settings)
+      : createDefaultSettings();
+
+    const db = await this.ensureOpen();
+    const tx = db.transaction(
+      [STORES.VOCABULARY, STORES.STAGES, STORES.PROGRESS, STORES.SETTINGS],
+      "readwrite"
+    );
+
+    const vocabStore = tx.objectStore(STORES.VOCABULARY);
+    const stageStore = tx.objectStore(STORES.STAGES);
+    const progressStore = tx.objectStore(STORES.PROGRESS);
+    const settingsStore = tx.objectStore(STORES.SETTINGS);
+
+    vocabStore.clear();
+    stageStore.clear();
+    progressStore.clear();
+    settingsStore.clear();
+
+    for (const item of validatedItems) {
+      vocabStore.put(item);
+    }
+    for (const stage of validatedStages) {
+      stageStore.put(stage);
+    }
+    for (const progress of validatedProgress) {
+      progressStore.put(progress);
+    }
+    settingsStore.put(validatedSettings);
+
+    await waitForTransaction(tx, "백업 JSON 복원");
+    return {
+      itemCount: validatedItems.length,
+      stageCount: validatedStages.length,
+      progressCount: validatedProgress.length,
+    };
+  }
+
+  /**
+   * 저장소 내 모든 데이터(단어, 스테이지, 진도, 설정)를 완전히 비웁니다.
+   * @returns {Promise<void>} 초기화 완료 Promise
+   */
+  async clearAllData() {
+    const db = await this.ensureOpen();
+    const tx = db.transaction(
+      [STORES.VOCABULARY, STORES.STAGES, STORES.PROGRESS, STORES.SETTINGS],
+      "readwrite"
+    );
+    tx.objectStore(STORES.VOCABULARY).clear();
+    tx.objectStore(STORES.STAGES).clear();
+    tx.objectStore(STORES.PROGRESS).clear();
+    tx.objectStore(STORES.SETTINGS).clear();
+    await waitForTransaction(tx, "전체 데이터 초기화");
+  }
+}
+

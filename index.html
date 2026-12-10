@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#4f46e5" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>VocaQuest - 스테이지 영단어 게임</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png" />
+  <link rel="stylesheet" href="./styles/main.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="app-header">
+      <div class="brand-group">
+        <button
+          id="hidden-menu-trigger"
+          type="button"
+          class="brand-button"
+          aria-label="VocaQuest (5회 연속 클릭 시 부모님 히든 메뉴)"
+          title="5회 연속 클릭 시 부모님 히든 메뉴"
+        >
+          <span class="brand-badge">VQ</span>
+          <span class="brand-title">VocaQuest</span>
+        </button>
+        <span class="app-subtitle">10단어 스테이지 · 누적 복습 게임</span>
+      </div>
+      <div class="header-actions">
+        <span id="stage-summary-badge" class="status-pill">로딩 중...</span>
+      </div>
+    </header>
+
+    <div id="global-error-banner" class="error-banner" role="alert" hidden>
+      <span id="global-error-message"></span>
+      <button id="global-error-close" type="button" class="btn-text">닫기</button>
+    </div>
+
+    <div id="toast-banner" class="toast-banner" role="status" aria-live="polite" hidden>
+      <span id="toast-message"></span>
+    </div>
+
+    <main id="main-workspace" class="main-workspace">
+      <section class="card">
+        <p>학습 데이터를 불러오는 중입니다...</p>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
+

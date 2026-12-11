@@ -184,9 +184,14 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
   pinInput.type = "password";
   pinInput.id = "pin-primary-input";
   pinInput.className = "field-input";
+  pinInput.name = "hidden-pin";
   pinInput.placeholder = configured
     ? "등록한 암호 입력"
     : "새 암호 입력 (4~32자)";
+  pinInput.setAttribute(
+    "aria-label",
+    configured ? "등록한 암호" : "새 암호 (4~32자)"
+  );
   pinInput.autocomplete = "off";
 
   /** @type {HTMLInputElement | null} */
@@ -196,7 +201,9 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
     confirmInput.type = "password";
     confirmInput.id = "pin-confirm-input";
     confirmInput.className = "field-input";
+    confirmInput.name = "hidden-pin-confirm";
     confirmInput.placeholder = "새 암호 다시 입력";
+    confirmInput.setAttribute("aria-label", "새 암호 확인");
     confirmInput.autocomplete = "off";
   }
 
@@ -418,6 +425,14 @@ export function renderHiddenMenuView(container, state, handlers) {
     10,
     0.5
   );
+  const selfApproveField = createNumberField(
+    "setting-self-approve-limit",
+    "유사 뜻 인정 횟수 (0=끄기, 퀴즈당)",
+    currentSettings.selfApproveLimitPerQuiz,
+    0,
+    10,
+    1
+  );
 
   const directionGroup = document.createElement("div");
   directionGroup.className = "field-group";
@@ -457,6 +472,7 @@ export function renderHiddenMenuView(container, state, handlers) {
     cumPassField.group,
     cumCountField.group,
     weightField.group,
+    selfApproveField.group,
     directionGroup,
     ttsField.group
   );
@@ -505,6 +521,10 @@ export function renderHiddenMenuView(container, state, handlers) {
         cumulativeQuizPassPercent: Number.parseInt(cumPassField.input.value, 10),
         cumulativeQuestionCount: Number.parseInt(cumCountField.input.value, 10),
         wrongWeightMultiplier: Number.parseFloat(weightField.input.value),
+        selfApproveLimitPerQuiz: Number.parseInt(
+          selfApproveField.input.value,
+          10
+        ),
         quizDirection: directionSelect.value,
         ttsRate: Number.parseFloat(ttsField.input.value),
       });

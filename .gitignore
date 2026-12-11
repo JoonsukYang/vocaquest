@@ -1,5 +1,6 @@
 # macOS
 .DS_Store
+.opencode/
 
 # 앱에서 내보낸 백업 파일이 저장소에 올라가지 않도록 방지
 vocaquest-backup-*.json
@@ -9,3 +10,6 @@ run
 
 # 임시 리뷰 문서
 Problem.md
+DESIGN.md
+*.txt
+

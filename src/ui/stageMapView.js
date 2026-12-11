@@ -69,7 +69,7 @@ export function renderStageMapView(container, state, handlers) {
     loadBtn.textContent = "샘플 단어장(60단어) 불러오기";
     loadBtn.addEventListener("click", async () => {
       loadBtn.disabled = true;
-      loadBtn.textContent = "불러오는 중...";
+      loadBtn.textContent = "불러오는 중…";
       try {
         await handlers.onLoadSampleCsv();
       } finally {
@@ -88,6 +88,12 @@ export function renderStageMapView(container, state, handlers) {
   const weakWordCount = Array.from(progressMap.values()).filter(
     (p) => p.wrongCount > 0 && p.streak < 3
   ).length;
+
+  // 접근성: 로드맵 화면의 최상위 제목 (시각적으로는 숨김, heading 위계 h1 → h2 보정)
+  const srHeading = document.createElement("h1");
+  srHeading.className = "sr-only";
+  srHeading.textContent = "학습 스테이지 로드맵";
+  container.appendChild(srHeading);
 
   // 1. 상단 전체 진행 요약 카드
   const summaryCard = document.createElement("section");

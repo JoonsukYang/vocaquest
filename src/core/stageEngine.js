@@ -460,10 +460,12 @@ function extractPrimaryKoreanMeaning(rawKorean) {
 }
 
 /**
- * 영어→한국어 뜻 타이핑 시 사용할 1단계(초성) / 2단계(앞 절반 + 초성) 힌트를 생성합니다.
+ * 영어→한국어 뜻 타이핑 시 사용할 1단계(첫 글자 초성) / 2단계(앞 절반 + 초성) 힌트를 생성합니다.
+ * 1단계는 영어 첫 글자 힌트와 동일한 규칙을 따릅니다. 각 어절의 첫 글자 초성만 공개하고
+ * 나머지 글자는 "_"로 가립니다 (예: "성취하다" → "ㅅ _ _ _").
  * @param {string} expectedKorean - 정답 한국어 뜻
- * @param {1 | 2} [hintLevel] - 1: 초성 힌트, 2: 앞 절반 음절 공개 + 나머지 초성
- * @returns {string} 한국어 힌트 문자열 (예: "ㅅ ㅊ ㅎ ㄷ (4글자)")
+ * @param {1 | 2} [hintLevel] - 1: 첫 글자 초성 힌트, 2: 앞 절반 음절 공개 + 나머지 초성
+ * @returns {string} 한국어 힌트 문자열 (예: "ㅅ _ _ _ (4글자)")
  * @throws {TypeError | RangeError} 입력이 비어 있거나 힌트 레벨이 유효하지 않을 때 발생
  */
 export function buildKoreanTypingHint(expectedKorean, hintLevel = 1) {
@@ -482,8 +484,17 @@ export function buildKoreanTypingHint(expectedKorean, hintLevel = 1) {
     const chars = Array.from(token);
     totalChars += chars.length;
 
-    const revealCount =
-      hintLevel === 1 ? 0 : Math.max(1, Math.ceil(chars.length / 2));
+    if (hintLevel === 1) {
+      return chars
+        .map((ch, idx) =>
+          idx === 0 || ch === "-" || ch === "'"
+            ? toHangulChoseong(ch)
+            : "_"
+        )
+        .join(" ");
+    }
+
+    const revealCount = Math.max(1, Math.ceil(chars.length / 2));
 
     return chars
       .map((ch, idx) => (idx < revealCount ? ch : toHangulChoseong(ch)))

@@ -353,7 +353,7 @@ export function registerStageEngineTests(runner) {
 
     assertEqual(
       buildKoreanTypingHint("성취하다; 이루다", 1),
-      "ㅅ ㅊ ㅎ ㄷ (4글자)"
+      "ㅅ _ _ _ (4글자)"
     );
     assertEqual(
       buildKoreanTypingHint("성취하다; 이루다", 2),
@@ -361,7 +361,7 @@ export function registerStageEngineTests(runner) {
     );
     assertEqual(
       buildKoreanTypingHint("~을 돌보다; 처리하다", 1),
-      "ㄷ ㅂ ㄷ (3글자)"
+      "ㄷ _ _ (3글자)"
     );
 
     assertThrows(() => buildTypingHint("", 1), TypeError);

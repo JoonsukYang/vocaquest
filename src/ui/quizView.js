@@ -69,6 +69,13 @@ export function renderQuizView(container, params, handlers) {
   let correctCount = 0;
   let selfApprovedCount = 0;
   let hintLevel = 0;
+  // 이번 퀴즈에서 "유사 뜻 인정"을 사용할 수 있는 남은 횟수 (히든 메뉴 설정, 기본 2회)
+  const selfApproveRemaining =
+    Number.isInteger(settings.selfApproveLimitPerQuiz) &&
+    settings.selfApproveLimitPerQuiz > 0
+      ? settings.selfApproveLimitPerQuiz
+      : 0;
+  let selfApproveUsedCount = 0;
   /** @type {import("../models/types.js").QuizQuestion[]} */
   const wrongQuestions = [];
   let isDisposed = false;
@@ -228,6 +235,11 @@ export function renderQuizView(container, params, handlers) {
     speakHintBtn.id = "quiz-speak-btn";
     speakHintBtn.className = "btn btn-secondary";
     speakHintBtn.textContent = "🔊 발음 듣기";
+    // 한글 뜻 → 영어 스펠링 문제에서는 영어 발음이 곧 정답 힌트가 되므로 비활성화합니다.
+    speakHintBtn.disabled = !isEnToKo;
+    speakHintBtn.title = isEnToKo
+      ? "영어 단어 발음을 들려줍니다"
+      : "영어 단어를 맞히는 문제에서는 발음이 정답 힌트가 되어 사용할 수 없습니다";
     speakHintBtn.addEventListener("click", () => {
       playAudio(question.expectedEnglish);
     });
@@ -238,16 +250,14 @@ export function renderQuizView(container, params, handlers) {
     spellHintBtn.className = "btn btn-secondary";
     spellHintBtn.textContent = isEnToKo ? "💡 초성 힌트" : "💡 첫 글자 힌트";
     spellHintBtn.addEventListener("click", () => {
-      hintLevel = hintLevel === 0 ? 1 : 2;
+      // 힌트는 1단계(초성/첫 글자)만 제공합니다. (절반 힌트 단계 제거)
+      hintLevel = 1;
       hintArea.textContent = isEnToKo
         ? buildKoreanTypingHint(question.promptKorean, hintLevel)
         : buildTypingHint(question.expectedEnglish, hintLevel);
       hintArea.hidden = false;
-      spellHintBtn.textContent =
-        hintLevel === 1 ? "💡 절반 힌트 보기" : "💡 힌트 최대";
-      if (hintLevel === 2) {
-        spellHintBtn.disabled = true;
-      }
+      spellHintBtn.textContent = "💡 힌트 표시됨";
+      spellHintBtn.disabled = true;
       inputEl.focus();
     });
 
@@ -265,6 +275,11 @@ export function renderQuizView(container, params, handlers) {
     inputEl.type = "text";
     inputEl.id = "quiz-answer-input";
     inputEl.className = "quiz-input";
+    inputEl.name = "quiz-answer";
+    inputEl.setAttribute(
+      "aria-label",
+      isEnToKo ? "정답: 한국어 뜻 입력" : "정답: 영어 단어 입력"
+    );
     inputEl.placeholder = isEnToKo
       ? "한국어 뜻을 입력하세요"
       : question.itemType === "idiom"
@@ -340,7 +355,12 @@ export function renderQuizView(container, params, handlers) {
       );
       workingProgress.set(question.itemId, updated);
 
-      playAudio(question.expectedEnglish);
+      // 정답일 때는 예문을, 오답/건너뛰기일 때는 단어 발음을 들려줍니다.
+      if (isCorrect && question.exampleEn) {
+        playAudio(question.exampleEn);
+      } else {
+        playAudio(question.expectedEnglish);
+      }
       renderFeedback(
         isCorrect,
         isSkip,
@@ -385,26 +405,33 @@ export function renderQuizView(container, params, handlers) {
 
       if (!isCorrect && submittedText) {
         const userLine = document.createElement("div");
-        userLine.style.fontSize = "13px";
+        userLine.className = "quiz-feedback-userline";
         userLine.textContent = `내 입력: ${submittedText}`;
         box.appendChild(userLine);
       }
 
       if (question.exampleEn) {
         const exampleLine = document.createElement("div");
-        exampleLine.style.fontSize = "13px";
-        exampleLine.style.color = "var(--text-secondary)";
+        exampleLine.className = "quiz-feedback-example";
         exampleLine.textContent = `예문: ${question.exampleEn}`;
         box.appendChild(exampleLine);
       }
 
-      if (!isCorrect && !isSkip && isEnToKo) {
+      if (
+        !isCorrect &&
+        !isSkip &&
+        isEnToKo &&
+        selfApproveRemaining - selfApproveUsedCount > 0
+      ) {
         const overrideBtn = document.createElement("button");
         overrideBtn.type = "button";
         overrideBtn.id = "quiz-self-approve-btn";
         overrideBtn.className = "btn btn-secondary";
-        overrideBtn.textContent = "유사 뜻으로 맞음 인정하기";
+        overrideBtn.textContent = `유사 뜻으로 맞음 인정하기 (남은 ${
+          selfApproveRemaining - selfApproveUsedCount
+        }회)`;
         overrideBtn.addEventListener("click", () => {
+          selfApproveUsedCount += 1;
           correctCount += 1;
           selfApprovedCount += 1;
           const wrongIdx = wrongQuestions.lastIndexOf(question);
@@ -420,6 +447,10 @@ export function renderQuizView(container, params, handlers) {
 
           box.className = "quiz-feedback correct";
           statusTitle.textContent = "유사 뜻으로 정답 인정되었습니다 ✓";
+          // 인정 = 정답 처리이므로 정답과 동일하게 예문을 들려줍니다.
+          if (question.exampleEn) {
+            playAudio(question.exampleEn);
+          }
           overrideBtn.remove();
           nextBtn.focus();
         });
@@ -550,6 +581,10 @@ export function renderQuizView(container, params, handlers) {
         listenBtn.type = "button";
         listenBtn.className = "btn btn-secondary";
         listenBtn.textContent = "🔊";
+        listenBtn.setAttribute(
+          "aria-label",
+          `${wq.expectedEnglish} 발음 듣기`
+        );
         listenBtn.addEventListener("click", () => playAudio(wq.expectedEnglish));
 
         li.append(textWrap, listenBtn);

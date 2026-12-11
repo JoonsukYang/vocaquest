@@ -55,6 +55,7 @@
  * @property {number} cumulativeQuestionCount - 누적 퀴즈 출제 문항 수 (1~50)
  * @property {number} wrongWeightMultiplier - 오답 가중치 배수 (0~10)
  * @property {QuizDirectionMode} quizDirection - 퀴즈 출제 방향 ("mixed" | "ko_to_en" | "en_to_ko")
+ * @property {number} selfApproveLimitPerQuiz - 영어→한글 문항의 "유사 뜻 인정" 퀴즈당 허용 횟수 (0=비활성, 0~10)
  * @property {number} ttsRate - 영어 발음 재생 속도 (0.5~1.5)
  * @property {string | null} hiddenPinHash - 히든 메뉴 PIN SHA-256 해시 (미설정 시 null)
  * @property {string | null} hiddenPinSalt - 히든 메뉴 PIN 솔트 (미설정 시 null)
@@ -321,6 +322,15 @@ export function validateAppSettings(settings) {
     throw new RangeError("ttsRate는 0.5~1.5 사이의 숫자여야 합니다.");
   }
   if (
+    !Number.isInteger(settings.selfApproveLimitPerQuiz) ||
+    settings.selfApproveLimitPerQuiz < 0 ||
+    settings.selfApproveLimitPerQuiz > 10
+  ) {
+    throw new RangeError(
+      "selfApproveLimitPerQuiz는 0~10 사이의 정수여야 합니다."
+    );
+  }
+  if (
     settings.hiddenPinHash !== null &&
     typeof settings.hiddenPinHash !== "string"
   ) {
@@ -357,6 +367,7 @@ export function createDefaultSettings(overrides = {}) {
     cumulativeQuestionCount: 10,
     wrongWeightMultiplier: 2.5,
     quizDirection: "mixed",
+    selfApproveLimitPerQuiz: 2,
     ttsRate: 0.95,
     hiddenPinHash: null,
     hiddenPinSalt: null,

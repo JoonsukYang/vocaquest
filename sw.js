@@ -1,10 +1,11 @@
-const CACHE_NAME = "vocaquest-shell-v4";
+const CACHE_NAME = "vocaquest-shell-v5";
 
 const CORE_SHELL_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
   "./styles/main.css",
+  "./styles/fonts/baloo2-latin-var.woff2",
   "./icons/icon.svg",
   "./data/sample_vocab.csv",
   "./src/main.js",

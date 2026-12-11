@@ -426,7 +426,7 @@ export function registerUiFlowTests(runner) {
       host.querySelector("#quiz-spell-hint-btn").click();
       assertEqual(
         host.querySelector("#quiz-hint-area").textContent,
-        "ㅊ ㅊ ㅎ (3글자)"
+        "ㅊ _ _ (3글자)"
       );
       host.querySelector("#quiz-skip-btn").click();
       assertTrue(

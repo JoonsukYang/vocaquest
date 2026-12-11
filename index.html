@@ -3,11 +3,28 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#4f46e5" />
+  <meta name="theme-color" content="#2563eb" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>VocaQuest - 스테이지 영단어 게임</title>
+  <script>
+    // 저장된 테마를 CSS 적용 전에 복원해 다크 모드 깜빡임(FOUC)을 방지합니다.
+    try {
+      if (localStorage.getItem("vocaquest-theme") === "dark") {
+        document.documentElement.dataset.theme = "dark";
+      }
+    } catch (error) {
+      /* localStorage 사용 불가 환경에서는 라이트 모드 기본값 유지 */
+    }
+  </script>
   <link rel="manifest" href="./manifest.json" />
+  <link
+    rel="preload"
+    href="./styles/fonts/baloo2-latin-var.woff2"
+    as="font"
+    type="font/woff2"
+    crossorigin
+  />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png" />
   <link rel="stylesheet" href="./styles/main.css" />
@@ -29,7 +46,48 @@
         <span class="app-subtitle">10단어 스테이지 · 누적 복습 게임</span>
       </div>
       <div class="header-actions">
-        <span id="stage-summary-badge" class="status-pill">로딩 중...</span>
+        <span id="stage-summary-badge" class="status-pill">로딩 중…</span>
+        <button
+          id="theme-toggle-btn"
+          type="button"
+          class="theme-toggle"
+          aria-pressed="false"
+          aria-label="다크 모드 켜기"
+          title="다크 모드 켜기"
+        >
+          <svg
+            class="icon-sun"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" />
+            <path d="M12 20v2" />
+            <path d="m4.93 4.93 1.41 1.41" />
+            <path d="m17.66 17.66 1.41 1.41" />
+            <path d="M2 12h2" />
+            <path d="M20 12h2" />
+            <path d="m6.34 17.66-1.41 1.41" />
+            <path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+          <svg
+            class="icon-moon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
       </div>
     </header>
 
@@ -44,7 +102,7 @@
 
     <main id="main-workspace" class="main-workspace">
       <section class="card">
-        <p>학습 데이터를 불러오는 중입니다...</p>
+        <p>학습 데이터를 불러오는 중입니다…</p>
       </section>
     </main>
   </div>

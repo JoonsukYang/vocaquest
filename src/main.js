@@ -19,6 +19,9 @@ import { renderStageMapView } from "./ui/stageMapView.js";
 
 const SAMPLE_CSV_PATH = "./data/sample_vocab.csv";
 const HIDDEN_TRIGGER_TAPS = 5;
+const THEME_STORAGE_KEY = "vocaquest-theme";
+const LIGHT_THEME_COLOR = "#2563eb";
+const DARK_THEME_COLOR = "#16181c";
 
 const workspaceEl = document.getElementById("main-workspace");
 const modalRootEl = document.getElementById("modal-root");
@@ -29,6 +32,8 @@ const errorCloseBtn = document.getElementById("global-error-close");
 const toastBannerEl = document.getElementById("toast-banner");
 const toastMessageEl = document.getElementById("toast-message");
 const hiddenTriggerBtn = document.getElementById("hidden-menu-trigger");
+const themeToggleBtn = document.getElementById("theme-toggle-btn");
+const themeColorMetaEl = document.querySelector('meta[name="theme-color"]');
 
 const repo = new VocaRepository();
 const speechService = new SpeechService();
@@ -576,6 +581,63 @@ function startCumulativeQuiz(stageNumber) {
  * PWA 오프라인 지원을 위한 Service Worker를 등록합니다.
  * @returns {Promise<void>}
  */
+/**
+ * 저장된 테마 설정을 읽어 반환합니다. 기본값은 라이트 모드입니다.
+ * @returns {"light" | "dark"} 테마
+ */
+function getStoredTheme() {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
+/**
+ * html 요소에 테마를 적용하고 토글 버튼·테마색 메타를 동기화합니다.
+ * @param {"light" | "dark"} theme - 적용할 테마
+ * @returns {void}
+ */
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+
+  if (themeToggleBtn) {
+    themeToggleBtn.setAttribute("aria-pressed", String(isDark));
+    const label = isDark
+      ? "다크 모드 끄기 (밝은 화면으로)"
+      : "다크 모드 켜기";
+    themeToggleBtn.setAttribute("aria-label", label);
+    themeToggleBtn.title = label;
+  }
+
+  if (themeColorMetaEl) {
+    themeColorMetaEl.setAttribute(
+      "content",
+      isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR
+    );
+  }
+}
+
+/**
+ * 테마를 전환하고 localStorage에 저장합니다.
+ * @returns {void}
+ */
+function toggleTheme() {
+  const nextTheme =
+    document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  applyTheme(nextTheme);
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+  } catch {
+    // 저장 불가 환경에서는 세션 동안만 테마가 유지됩니다.
+  }
+}
+
+/**
+ * PWA 오프라인 지원을 위한 Service Worker를 등록합니다.
+ * @returns {Promise<void>}
+ */
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) {
     return;
@@ -609,6 +671,12 @@ async function bootstrap() {
   errorCloseBtn.addEventListener("click", () => {
     errorBannerEl.hidden = true;
   });
+
+  // 테마(라이트 기본) 복원 및 토글 연결 — 선택은 localStorage에 저장됩니다.
+  applyTheme(getStoredTheme());
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener("click", toggleTheme);
+  }
 
   // 앱이 백그라운드로 이동하거나 페이지가 닫힐 때 TTS 음성을 즉시 정지
   document.addEventListener("visibilitychange", () => {

@@ -228,6 +228,14 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* PWA 전체화면(standalone/black-translucent)에서 상태바·홈 인디케이터에
+   콘텐츠가 가려지지 않도록 세이프 에어리어를 확보합니다.
+   body에 적용해 브레이크포인트의 .app-shell padding과 충돌하지 않게 합니다. */
+body {
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
 /* 보조 기술 사용자용 화면 밖 숨김 (heading 위계 보정 등) */
 .sr-only {
   position: absolute;
@@ -1204,6 +1212,8 @@ body {
   align-items: center;
   justify-content: center;
   padding: var(--space-4);
+  padding-top: calc(var(--space-4) + env(safe-area-inset-top, 0px));
+  padding-bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
   z-index: 50;
   overflow-y: auto; /* 화면보다 큰 다이얼로그 스크롤 */
   overscroll-behavior: contain; /* 배경 스크롤 전파 차단 */

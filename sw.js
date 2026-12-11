@@ -1,4 +1,4 @@
-const CACHE_NAME = "vocaquest-shell-v5";
+const CACHE_NAME = "vocaquest-shell-v6";
 
 const CORE_SHELL_ASSETS = [
   "./",

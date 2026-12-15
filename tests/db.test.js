@@ -149,6 +149,84 @@ export function registerDbTests(runner) {
     repo.close();
   });
 
+  runner.test("IndexedDB: 동일 Day 재가져오기 시 단어 진도와 스테이지 상태 보존, 사라진 단어 진도만 삭제", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const day1Report = parseCsvText(buildTestDayCsv(1));
+    await repo.importDeck(day1Report.items, day1Report.stages, {
+      mode: "merge_by_day",
+    });
+
+    const targetItem = day1Report.items[0];
+    await repo.saveWordProgressBatch([
+      {
+        ...createWordProgress(targetItem.id),
+        wrongCount: 3,
+        correctCount: 5,
+        streak: 2,
+        lastStudiedAt: "2026-12-08T12:00:00.000Z",
+      },
+    ]);
+
+    const stage1 = await repo.getStage(1);
+    await repo.saveStageAndUnlockNext(
+      {
+        ...stage1,
+        isFlashcardCompleted: true,
+        isFirstQuizPassed: true,
+        isCleared: true,
+        stars: 2,
+      },
+      true
+    );
+
+    // 같은 Day CSV를 다시 파싱하면 새 UUID가 발급되지만, 병합 시 기존 ID가 재사용돼야 합니다.
+    const reReport = parseCsvText(buildTestDayCsv(1));
+    assertTrue(
+      reReport.items[0].id !== day1Report.items[0].id,
+      "재파싱 시 새 UUID가 발급됨을 확인"
+    );
+    const reResult = await repo.importDeck(reReport.items, reReport.stages, {
+      mode: "merge_by_day",
+    });
+    assertEqual(reResult.totalItems, 30);
+    assertEqual(reResult.reusedItemCount, 30);
+    assertEqual(reResult.preservedProgressCount, 1);
+    assertEqual(reResult.deletedProgressCount, 0);
+
+    const preservedProgress = await repo.getWordProgress(targetItem.id);
+    assertTrue(preservedProgress !== null, "재가져오기 후 진도가 유지되어야 함");
+    assertEqual(preservedProgress.wrongCount, 3);
+    assertEqual(preservedProgress.correctCount, 5);
+
+    const preservedStage1 = await repo.getStage(1);
+    assertEqual(preservedStage1.isCleared, true, "Stage 1 클리어 상태 보존");
+    assertEqual(preservedStage1.stars, 2);
+    assertEqual(preservedStage1.isUnlocked, true);
+
+    // 한 단어가 사라진 CSV로 다시 가져오면 그 단어 진도만 삭제되고 나머지는 유지됩니다.
+    const modifiedCsv = buildTestDayCsv(1).replace(
+      "word_1_1,뜻_1",
+      "word_1_1_replaced,뜻_1"
+    );
+    const modifiedReport = parseCsvText(modifiedCsv);
+    const modifiedResult = await repo.importDeck(
+      modifiedReport.items,
+      modifiedReport.stages,
+      { mode: "merge_by_day" }
+    );
+    assertEqual(modifiedResult.totalItems, 30);
+    assertEqual(modifiedResult.deletedProgressCount, 1);
+    assertEqual(
+      await repo.getWordProgress(targetItem.id),
+      null,
+      "사라진 단어의 진도만 삭제되어야 함"
+    );
+
+    repo.close();
+  });
+
   runner.test("IndexedDB: JSON 내보내기 → 전체 초기화 → JSON 복원 및 손상 JSON 거부", async () => {
     await deleteIndexedDb(TEST_DB_NAME);
     const repo = new VocaRepository(TEST_DB_NAME);
@@ -195,6 +273,11 @@ export function registerDbTests(runner) {
       correctCount: 5,
       streak: 2,
       lastStudiedAt: "2026-12-08T12:00:00.000Z",
+      repetitions: 0,
+      exposures: 0,
+      intervalDays: 0,
+      dueAt: null,
+      isMastered: false,
     });
     assertEqual(restoredSettings.firstQuizPassPercent, 75);
 
@@ -205,6 +288,48 @@ export function registerDbTests(runner) {
       RangeError
     );
     assertEqual((await repo.getAllVocabularyItems()).length, 30);
+
+    repo.close();
+  });
+
+  runner.test("IndexedDB: SRS 필드 없는 구 백업 복원 시 기본값 보완", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const report = parseCsvText(buildTestDayCsv(1));
+    const oldSettings = createDefaultSettings();
+    delete oldSettings.srsGraduationIntervalDays;
+    delete oldSettings.srsGraduationStreak;
+    delete oldSettings.srsMaintenanceIntervalDays;
+    delete oldSettings.wrongRetryIntervalDays;
+    delete oldSettings.flashcardRecordMode;
+
+    await repo.importBackupJson({
+      version: 1,
+      vocabularyItems: report.items,
+      stages: report.stages,
+      wordProgress: [
+        {
+          itemId: report.items[0].id,
+          wrongCount: 1,
+          correctCount: 2,
+          streak: 1,
+          lastStudiedAt: "2026-12-08T12:00:00.000Z",
+        },
+      ],
+      settings: oldSettings,
+    });
+
+    const progress = await repo.getWordProgress(report.items[0].id);
+    assertEqual(progress.repetitions, 3);
+    assertEqual(progress.exposures, 3);
+    assertEqual(progress.intervalDays, 0);
+    assertEqual(progress.dueAt, null);
+    assertEqual(progress.isMastered, false);
+
+    const settings = await repo.getSettings();
+    assertEqual(settings.srsGraduationIntervalDays, 35);
+    assertEqual(settings.flashcardRecordMode, "exposure");
 
     repo.close();
   });

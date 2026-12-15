@@ -1,5 +1,8 @@
 
-import { canStartFirstQuiz } from "../core/stageEngine.js";
+import {
+  canStartFirstQuiz,
+  resolveCumulativeAllowedWrongCount,
+} from "../core/stageEngine.js";
 
 /**
  * 별점(0~3)을 별 문자열로 변환합니다.
@@ -108,7 +111,7 @@ export function renderStageMapView(container, state, handlers) {
     { label: "취약 복습 단어", value: `${weakWordCount}개` },
     {
       label: "퀴즈 기준 · 방향",
-      value: `${settings.firstQuizPassPercent}%/${settings.cumulativeQuizPassPercent}% · ${formatDirectionLabel(settings.quizDirection)}`,
+      value: `${settings.firstQuizPassPercent}% · 누적 오답 허용 ${resolveCumulativeAllowedWrongCount(settings, settings.cumulativeQuestionCount)}문제 · ${formatDirectionLabel(settings.quizDirection)}`,
     },
   ];
 

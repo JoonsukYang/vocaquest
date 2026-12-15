@@ -219,6 +219,17 @@ function showStageMap() {
 function openHiddenMenu(initialNotice = null) {
   cleanupCurrentView();
   activeViewName = "hidden";
+
+  /** @type {Record<number, number>} */
+  const progressCountByDay = {};
+  for (const [itemId] of appState.progressMap) {
+    const item = appState.itemsById.get(itemId);
+    if (item) {
+      progressCountByDay[item.dayNumber] =
+        (progressCountByDay[item.dayNumber] ?? 0) + 1;
+    }
+  }
+
   activeViewCleanup = renderHiddenMenuView(
     workspaceEl,
     {
@@ -226,6 +237,11 @@ function openHiddenMenu(initialNotice = null) {
       stages: appState.stages,
       speechService,
       initialNotice,
+      existingDayNumbers: Array.from(
+        new Set(appState.stages.map((s) => s.dayNumber))
+      ).sort((a, b) => a - b),
+      progressCountByDay,
+      totalProgressCount: appState.progressMap.size,
     },
     {
       onSaveSettings: async (newSettings) => {
@@ -235,11 +251,40 @@ function openHiddenMenu(initialNotice = null) {
       onImportCsv: async (items, stages, mode, meta) => {
         const res = await repo.importDeck(items, stages, { mode });
         await refreshStateFromDb();
+        const importedDayLabels = Array.from(
+          new Set(items.map((item) => item.dayNumber))
+        )
+          .sort((a, b) => a - b)
+          .map((dayNumber) => `Day #${dayNumber}`)
+          .join(", ");
+        /** @type {string[]} */
+        const details = [...meta.warnings];
+        if (res.reusedItemCount > 0) {
+          details.push(
+            `기존 단어 ${res.reusedItemCount}개의 진도를 유지했습니다. (유지된 진도 ${res.preservedProgressCount}건)`
+          );
+        }
+        if (res.deletedProgressCount > 0) {
+          details.push(
+            `새 파일에 없는 단어의 진도 ${res.deletedProgressCount}건이 삭제되었습니다.`
+          );
+        }
+        const overwrittenDays = res.overwrittenDays ?? [];
+        for (const overwritten of overwrittenDays) {
+          if (overwritten.compositionChanged) {
+            details.push(
+              `Day #${overwritten.dayNumber} 구성이 바뀌어 스테이지 클리어 상태가 초기화됐습니다. (단어별 진도는 유지됨)`
+            );
+          }
+        }
+        const hasWarning =
+          meta.warnings.length > 0 ||
+          overwrittenDays.some((day) => day.compositionChanged);
         openHiddenMenu({
           section: "csv",
-          type: meta.warnings.length > 0 ? "warning" : "success",
-          message: `가져오기 성공! (${meta.encoding.toUpperCase()} 인코딩 · 이번 파일 ${items.length}개 항목 → 현재 전체 ${res.totalItems}개 단어, ${res.totalStages}개 스테이지)`,
-          details: meta.warnings,
+          type: hasWarning ? "warning" : "success",
+          message: `가져오기 성공! (${meta.encoding.toUpperCase()} 인코딩 · 가져온 ${importedDayLabels} · 이번 파일 ${items.length}개 항목 → 현재 전체 ${res.totalItems}개 단어, ${res.totalStages}개 스테이지)`,
+          details,
         });
         return res;
       },
@@ -343,9 +388,14 @@ function openFlashcard(stageNumber) {
         stage,
         items: stageItems,
         settings: appState.settings,
+        progressMap: appState.progressMap,
         speechService,
       },
       {
+        onRecordProgress: async (progressList) => {
+          await repo.saveWordProgressBatch(progressList);
+          await refreshStateFromDb();
+        },
         onComplete: async () => {
           const updatedStage = {
             ...stage,
@@ -508,7 +558,9 @@ function startCumulativeQuiz(stageNumber) {
       poolItems,
       appState.progressMap,
       appState.settings.cumulativeQuestionCount,
-      appState.settings.wrongWeightMultiplier
+      appState.settings.wrongWeightMultiplier,
+      Math.random,
+      { nowMs: Date.now(), settings: appState.settings }
     );
     const questions = buildQuizQuestions(
       picked,

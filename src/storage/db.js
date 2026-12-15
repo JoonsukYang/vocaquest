@@ -210,13 +210,103 @@ function validateWordProgress(raw) {
     throw new TypeError("wordProgress.lastStudiedAt는 문자열 또는 null이어야 합니다.");
   }
 
+  // SRS 필드는 구 기록·구 백업에 없을 수 있으므로, 없으면 기본값으로 보완합니다.
+  const defaultRepetitions = p.correctCount + p.wrongCount;
+  const repetitions =
+    p.repetitions === undefined ? defaultRepetitions : p.repetitions;
+  if (!Number.isInteger(repetitions) || repetitions < 0) {
+    throw new RangeError("wordProgress.repetitions는 0 이상의 정수여야 합니다.");
+  }
+  const exposures = p.exposures === undefined ? repetitions : p.exposures;
+  if (!Number.isInteger(exposures) || exposures < 0) {
+    throw new RangeError("wordProgress.exposures는 0 이상의 정수여야 합니다.");
+  }
+  const intervalDays = p.intervalDays === undefined ? 0 : p.intervalDays;
+  if (typeof intervalDays !== "number" || Number.isNaN(intervalDays) || intervalDays < 0) {
+    throw new RangeError("wordProgress.intervalDays는 0 이상의 숫자여야 합니다.");
+  }
+  const dueAt = p.dueAt === undefined ? null : p.dueAt;
+  if (dueAt !== null && typeof dueAt !== "string") {
+    throw new TypeError("wordProgress.dueAt는 문자열 또는 null이어야 합니다.");
+  }
+  const isMastered = p.isMastered === undefined ? false : p.isMastered;
+  if (typeof isMastered !== "boolean") {
+    throw new TypeError("wordProgress.isMastered는 boolean이어야 합니다.");
+  }
+
   return {
     itemId: p.itemId,
     wrongCount: p.wrongCount,
     correctCount: p.correctCount,
     streak: p.streak,
     lastStudiedAt: p.lastStudiedAt,
+    repetitions,
+    exposures,
+    intervalDays,
+    dueAt,
+    isMastered,
   };
+}
+
+/**
+ * 병합 가져오기 시 기존 아이템과 새 아이템을 대조하기 위한 정규화 매칭 키를 만듭니다.
+ * @param {import("../models/types.js").VocabularyItem} item - 단어 아이템
+ * @returns {string} Day 번호와 정규화된 영어 표현을 결합한 키
+ */
+export function buildItemMatchKey(item) {
+  const normalizedEnglish = item.english.trim().toLowerCase().replace(/\s+/g, " ");
+  return `${item.dayNumber}::${normalizedEnglish}`;
+}
+
+/**
+ * 새로 파싱한 아이템 중 기존 아이템과 같은 Day·영어 표현이 있으면 기존 ID를 재사용하도록 매핑합니다.
+ * CSV 파싱은 매번 새 UUID를 발급하므로, 이 매핑이 없으면 재가져오기 시 단어별 진도(itemId 기준)가 끊깁니다.
+ * @param {import("../models/types.js").VocabularyItem[]} newItems - 새로 가져온 아이템 목록
+ * @param {import("../models/types.js").VocabularyItem[]} existingItems - 기존 DB 아이템 목록
+ * @returns {{ items: import("../models/types.js").VocabularyItem[], idRemap: Map<string, string>, reusedIds: Set<string>, reusedCount: number }} ID 재사용 결과
+ */
+export function reuseExistingItemIds(newItems, existingItems) {
+  /** @type {Map<string, import("../models/types.js").VocabularyItem>} */
+  const existingByKey = new Map(
+    existingItems.map((item) => [buildItemMatchKey(item), item])
+  );
+  /** @type {Map<string, string>} */
+  const idRemap = new Map();
+  /** @type {Set<string>} */
+  const reusedIds = new Set();
+  let reusedCount = 0;
+
+  const items = newItems.map((item) => {
+    const existing = existingByKey.get(buildItemMatchKey(item));
+    if (existing) {
+      reusedCount += 1;
+      reusedIds.add(existing.id);
+      idRemap.set(item.id, existing.id);
+      return { ...item, id: existing.id };
+    }
+    idRemap.set(item.id, item.id);
+    return item;
+  });
+
+  return { items, idRemap, reusedIds, reusedCount };
+}
+
+/**
+ * 두 ID 집합이 같은 원소들로 구성됐는지 비교합니다.
+ * @param {Set<string>} a - 첫 번째 집합
+ * @param {Set<string>} b - 두 번째 집합
+ * @returns {boolean} 동일 여부
+ */
+function areItemIdSetsEqual(a, b) {
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const id of a) {
+    if (!b.has(id)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -494,7 +584,8 @@ export class VocaRepository {
     /** @type {Map<string, import("../models/types.js").WordProgress>} */
     const map = new Map();
     for (const row of rows) {
-      map.set(row.itemId, row);
+      // SRS 필드가 없는 구 기록은 기본값으로 보완해 반환합니다.
+      map.set(row.itemId, validateWordProgress(row));
     }
     return map;
   }
@@ -514,7 +605,7 @@ export class VocaRepository {
     const store = tx.objectStore(STORES.PROGRESS);
     const row = await requestToPromise(store.get(itemId), "단일 진도 조회");
     await waitForTransaction(tx, "단일 진도 조회");
-    return row ?? null;
+    return row ? validateWordProgress(row) : null;
   }
 
   /**
@@ -571,31 +662,146 @@ export class VocaRepository {
     const validatedNewStages = stages.map((stage) => validateStageRecord(stage));
     const importedDays = new Set(validatedItems.map((item) => item.dayNumber));
 
+    const mergeInfo = {
+      importedDays: Array.from(importedDays).sort((a, b) => a - b),
+      reusedItemCount: 0,
+      preservedProgressCount: 0,
+      deletedProgressCount: 0,
+      /** @type {Array<{ dayNumber: number, compositionChanged: boolean, existingProgressCount: number, preservedProgressCount: number, deletedProgressCount: number }>} */
+      overwrittenDays: [],
+    };
+
     let finalItems = validatedItems;
-    let combinedStages = validatedNewStages.map((stage) => ({
-      ...stage,
-      isImportedNew: true,
-    }));
+    let workingNewStages = validatedNewStages;
+    /** @type {Array<Record<string, unknown>>} */
+    let combinedStages = [];
     /** @type {string[]} */
     let obsoleteItemIds = [];
 
     if (mode === "merge_by_day") {
       const existingItems = await this.getAllVocabularyItems();
       const existingStages = await this.getAllStages();
+      const existingProgressMap = await this.getAllWordProgress();
+
+      // 같은 Day·영어 표현의 기존 아이템이 있으면 ID를 재사용해 단어별 진도가 끊기지 않게 합니다.
+      const { items: reusedItems, idRemap, reusedIds, reusedCount } =
+        reuseExistingItemIds(validatedItems, existingItems);
+      mergeInfo.reusedItemCount = reusedCount;
+      mergeInfo.preservedProgressCount = Array.from(reusedIds).filter((id) =>
+        existingProgressMap.has(id)
+      ).length;
+
+      workingNewStages = validatedNewStages.map((stage) => ({
+        ...stage,
+        itemIds: stage.itemIds.map((id) => idRemap.get(id) ?? id),
+      }));
 
       const keptItems = existingItems.filter(
         (item) => !importedDays.has(item.dayNumber)
       );
       obsoleteItemIds = existingItems
-        .filter((item) => importedDays.has(item.dayNumber))
+        .filter(
+          (item) => importedDays.has(item.dayNumber) && !reusedIds.has(item.id)
+        )
         .map((item) => item.id);
+      mergeInfo.deletedProgressCount = obsoleteItemIds.filter((id) =>
+        existingProgressMap.has(id)
+      ).length;
+
+      // Day 단위 아이템 집합을 비교해 스테이지 상태를 승계할지 판단합니다.
+      /** @type {Map<number, Set<string>>} */
+      const existingDayItemIds = new Map();
+      for (const item of existingItems) {
+        if (!existingDayItemIds.has(item.dayNumber)) {
+          existingDayItemIds.set(item.dayNumber, new Set());
+        }
+        existingDayItemIds.get(item.dayNumber).add(item.id);
+      }
+      /** @type {Map<number, Set<string>>} */
+      const newDayItemIds = new Map();
+      for (const item of reusedItems) {
+        if (!newDayItemIds.has(item.dayNumber)) {
+          newDayItemIds.set(item.dayNumber, new Set());
+        }
+        newDayItemIds.get(item.dayNumber).add(item.id);
+      }
+
+      for (const dayNumber of importedDays) {
+        const existingDayIds = existingDayItemIds.get(dayNumber);
+        if (!existingDayIds) {
+          continue;
+        }
+        const dayItems = existingItems.filter(
+          (item) => item.dayNumber === dayNumber
+        );
+        mergeInfo.overwrittenDays.push({
+          dayNumber,
+          compositionChanged: !areItemIdSetsEqual(
+            existingDayIds,
+            newDayItemIds.get(dayNumber) ?? new Set()
+          ),
+          existingProgressCount: dayItems.filter((item) =>
+            existingProgressMap.has(item.id)
+          ).length,
+          preservedProgressCount: dayItems.filter(
+            (item) => reusedIds.has(item.id) && existingProgressMap.has(item.id)
+          ).length,
+          deletedProgressCount: dayItems.filter(
+            (item) =>
+              !reusedIds.has(item.id) && existingProgressMap.has(item.id)
+          ).length,
+        });
+      }
+
+      // Day 구성이 그대로면 기존 스테이지의 클리어·해금 상태를 새 스테이지에 승계합니다.
+      // 스테이지 배정은 셔플되므로 순번이 아닌 Day 전체 집합 동일 기준으로 판단합니다.
+      /** @type {Map<string, import("../models/types.js").StageRecord>} */
+      const existingStageByDayIndex = new Map(
+        existingStages.map((s) => [`${s.dayNumber}::${s.stageIndexInDay}`, s])
+      );
+      workingNewStages = workingNewStages.map((stage) => {
+        const existingStage = existingStageByDayIndex.get(
+          `${stage.dayNumber}::${stage.stageIndexInDay}`
+        );
+        const dayUnchanged =
+          existingStage &&
+          areItemIdSetsEqual(
+            existingDayItemIds.get(stage.dayNumber) ?? new Set(),
+            newDayItemIds.get(stage.dayNumber) ?? new Set()
+          );
+        if (!existingStage || !dayUnchanged) {
+          return stage;
+        }
+        return {
+          ...stage,
+          isUnlocked: existingStage.isUnlocked,
+          isFlashcardCompleted: existingStage.isFlashcardCompleted,
+          isFirstQuizPassed: existingStage.isFirstQuizPassed,
+          isCleared: existingStage.isCleared,
+          bestFirstRate: existingStage.bestFirstRate,
+          bestCumulativeRate: existingStage.bestCumulativeRate,
+          stars: existingStage.stars,
+          hasPreservedState: true,
+        };
+      });
 
       const keptStages = existingStages
         .filter((stage) => !importedDays.has(stage.dayNumber))
         .map((stage) => ({ ...stage, isImportedNew: false }));
 
-      finalItems = [...keptItems, ...validatedItems];
-      combinedStages = [...keptStages, ...combinedStages];
+      finalItems = [...keptItems, ...reusedItems];
+      combinedStages = [
+        ...keptStages,
+        ...workingNewStages.map((stage) => ({
+          ...stage,
+          isImportedNew: true,
+        })),
+      ];
+    } else {
+      combinedStages = workingNewStages.map((stage) => ({
+        ...stage,
+        isImportedNew: true,
+      }));
     }
 
     combinedStages.sort(
@@ -610,7 +816,7 @@ export class VocaRepository {
       const unlocked =
         idx === 0
           ? true
-          : current.isImportedNew
+          : current.isImportedNew && !current.hasPreservedState
             ? prevCleared
             : current.isUnlocked || prevCleared;
 
@@ -661,6 +867,7 @@ export class VocaRepository {
     return {
       totalItems: finalItems.length,
       totalStages: normalizedStages.length,
+      ...mergeInfo,
     };
   }
 

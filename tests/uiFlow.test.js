@@ -409,7 +409,7 @@ export function registerUiFlowTests(runner) {
       // 1번 문항(한→영): 스펠링 힌트 & 빈 입력 차단 & 정답 제출
       host.querySelector("#quiz-spell-hint-btn").click();
       assertTrue(
-        host.querySelector("#quiz-hint-area").textContent.startsWith("b _ _ _ _")
+        host.querySelector("#quiz-hint-area").textContent.startsWith("b _ _ v _")
       );
       host.querySelector("#quiz-submit-btn").click();
       assertTrue(host.querySelector("#quiz-next-btn") === null);

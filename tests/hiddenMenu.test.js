@@ -204,13 +204,14 @@ export function registerHiddenMenuTests(runner) {
 
       host.querySelector("#setting-require-flashcard").checked = false;
       host.querySelector("#setting-first-pass").value = "60";
-      host.querySelector("#setting-cum-pass").value = "70";
+      host.querySelector("#setting-cum-allowed-wrong").value = "3";
       host.querySelector("#setting-quiz-direction").value = "en_to_ko";
       host.querySelector("#hidden-save-settings-btn").click();
       await flushAsync();
 
       assertEqual(persistedSettings.requireFlashcardBeforeQuiz, false);
       assertEqual(persistedSettings.firstQuizPassPercent, 60);
+      assertEqual(persistedSettings.cumulativeAllowedWrongCount, 3);
       assertEqual(persistedSettings.cumulativeQuizPassPercent, 70);
       assertEqual(persistedSettings.quizDirection, "en_to_ko");
 

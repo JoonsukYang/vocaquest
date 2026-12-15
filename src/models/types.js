@@ -44,6 +44,11 @@
  * @property {number} correctCount - 누적 정답 횟수
  * @property {number} streak - 연속 정답 횟수
  * @property {string | null} lastStudiedAt - 마지막 학습 시각 (ISO 8601 문자열)
+ * @property {number} repetitions - 누적 인출(퀴즈 답변) 횟수
+ * @property {number} exposures - 누적 노출 횟수(플래시카드 포함)
+ * @property {number} intervalDays - 현재 SRS 간격(일, 신규 단어는 0)
+ * @property {string | null} dueAt - 다음 복습 예정 시각 (ISO 8601, null이면 즉시 복습 대상)
+ * @property {boolean} isMastered - 졸업(유지 복습 단계) 여부
  */
 
 /**
@@ -51,12 +56,18 @@
  * @property {string} id - 설정 레코드 고정 키 ("global")
  * @property {boolean} requireFlashcardBeforeQuiz - 1차 퀴즈 해금 시 플래시카드 완료 필수 여부
  * @property {number} firstQuizPassPercent - 1차 퀴즈 통과 기준 정답률 (1~100)
- * @property {number} cumulativeQuizPassPercent - 누적 퀴즈 통과 기준 정답률 (1~100)
+ * @property {number} cumulativeQuizPassPercent - 누적 퀴즈 통과 기준 정답률 (1~100, 구 설정 호환용으로 유지하며 허용 오답 수에서 자동 계산)
+ * @property {number} cumulativeAllowedWrongCount - 누적 퀴즈에서 통과 가능한 오답 수 (0~50)
  * @property {number} cumulativeQuestionCount - 누적 퀴즈 출제 문항 수 (1~50)
  * @property {number} wrongWeightMultiplier - 오답 가중치 배수 (0~10)
  * @property {QuizDirectionMode} quizDirection - 퀴즈 출제 방향 ("mixed" | "ko_to_en" | "en_to_ko")
  * @property {number} selfApproveLimitPerQuiz - 영어→한글 문항의 "유사 뜻 인정" 퀴즈당 허용 횟수 (0=비활성, 0~10)
  * @property {number} ttsRate - 영어 발음 재생 속도 (0.5~1.5)
+ * @property {number} srsGraduationIntervalDays - SRS 졸업 간격 기준(일, 7~90)
+ * @property {number} srsGraduationStreak - SRS 졸업 연속 정답 기준 (1~10)
+ * @property {number} srsMaintenanceIntervalDays - 졸업 후 유지 복습 간격(일, 14~180)
+ * @property {number} wrongRetryIntervalDays - 오답 후 재출제까지 간격(일, 0~7)
+ * @property {"off" | "exposure" | "grade"} flashcardRecordMode - 플래시카드 학습 기록 방식
  * @property {string | null} hiddenPinHash - 히든 메뉴 PIN SHA-256 해시 (미설정 시 null)
  * @property {string | null} hiddenPinSalt - 히든 메뉴 PIN 솔트 (미설정 시 null)
  */
@@ -259,6 +270,11 @@ export function createWordProgress(itemId) {
     correctCount: 0,
     streak: 0,
     lastStudiedAt: null,
+    repetitions: 0,
+    exposures: 0,
+    intervalDays: 0,
+    dueAt: null,
+    isMastered: false,
   };
 }
 
@@ -294,6 +310,13 @@ export function validateAppSettings(settings) {
     throw new RangeError("cumulativeQuizPassPercent는 1~100 사이의 정수여야 합니다.");
   }
   if (
+    !Number.isInteger(settings.cumulativeAllowedWrongCount) ||
+    settings.cumulativeAllowedWrongCount < 0 ||
+    settings.cumulativeAllowedWrongCount > 50
+  ) {
+    throw new RangeError("cumulativeAllowedWrongCount는 0~50 사이의 정수여야 합니다.");
+  }
+  if (
     !Number.isInteger(settings.cumulativeQuestionCount) ||
     settings.cumulativeQuestionCount < 1 ||
     settings.cumulativeQuestionCount > 50
@@ -320,6 +343,43 @@ export function validateAppSettings(settings) {
     settings.ttsRate > 1.5
   ) {
     throw new RangeError("ttsRate는 0.5~1.5 사이의 숫자여야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.srsGraduationIntervalDays) ||
+    settings.srsGraduationIntervalDays < 7 ||
+    settings.srsGraduationIntervalDays > 90
+  ) {
+    throw new RangeError("srsGraduationIntervalDays는 7~90 사이의 정수여야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.srsGraduationStreak) ||
+    settings.srsGraduationStreak < 1 ||
+    settings.srsGraduationStreak > 10
+  ) {
+    throw new RangeError("srsGraduationStreak는 1~10 사이의 정수여야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.srsMaintenanceIntervalDays) ||
+    settings.srsMaintenanceIntervalDays < 14 ||
+    settings.srsMaintenanceIntervalDays > 180
+  ) {
+    throw new RangeError("srsMaintenanceIntervalDays는 14~180 사이의 정수여야 합니다.");
+  }
+  if (
+    !Number.isInteger(settings.wrongRetryIntervalDays) ||
+    settings.wrongRetryIntervalDays < 0 ||
+    settings.wrongRetryIntervalDays > 7
+  ) {
+    throw new RangeError("wrongRetryIntervalDays는 0~7 사이의 정수여야 합니다.");
+  }
+  if (
+    settings.flashcardRecordMode !== "off" &&
+    settings.flashcardRecordMode !== "exposure" &&
+    settings.flashcardRecordMode !== "grade"
+  ) {
+    throw new TypeError(
+      'flashcardRecordMode는 "off", "exposure", "grade" 중 하나여야 합니다.'
+    );
   }
   if (
     !Number.isInteger(settings.selfApproveLimitPerQuiz) ||
@@ -364,15 +424,41 @@ export function createDefaultSettings(overrides = {}) {
     requireFlashcardBeforeQuiz: true,
     firstQuizPassPercent: 80,
     cumulativeQuizPassPercent: 80,
+    cumulativeAllowedWrongCount: 2,
     cumulativeQuestionCount: 10,
     wrongWeightMultiplier: 2.5,
     quizDirection: "mixed",
     selfApproveLimitPerQuiz: 2,
     ttsRate: 0.95,
+    srsGraduationIntervalDays: 35,
+    srsGraduationStreak: 3,
+    srsMaintenanceIntervalDays: 60,
+    wrongRetryIntervalDays: 1,
+    flashcardRecordMode: "exposure",
     hiddenPinHash: null,
     hiddenPinSalt: null,
   };
 
-  return validateAppSettings({ ...baseSettings, ...overrides });
+  const mergedSettings = { ...baseSettings, ...overrides };
+
+  // 구 설정·구 백업(cumulativeAllowedWrongCount 필드 없음)은 기존 정답률 기준으로 허용 오답 수를 환산합니다.
+  if (
+    overrides.cumulativeAllowedWrongCount === undefined &&
+    (overrides.cumulativeQuizPassPercent !== undefined ||
+      overrides.cumulativeQuestionCount !== undefined)
+  ) {
+    const percent =
+      overrides.cumulativeQuizPassPercent ??
+      baseSettings.cumulativeQuizPassPercent;
+    const questionCount =
+      overrides.cumulativeQuestionCount ??
+      baseSettings.cumulativeQuestionCount;
+    mergedSettings.cumulativeAllowedWrongCount = Math.min(
+      50,
+      Math.max(0, Math.round((questionCount * (100 - percent)) / 100))
+    );
+  }
+
+  return validateAppSettings(mergedSettings);
 }
 

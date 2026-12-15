@@ -1,4 +1,9 @@
 
+import {
+  applyAnswerToProgress,
+  applyExposureToProgress,
+} from "../core/stageEngine.js";
+
 const DEFAULT_DECISION_COOLDOWN_MS = 220;
 
 /**
@@ -8,6 +13,7 @@ const DEFAULT_DECISION_COOLDOWN_MS = 220;
  * @param {import("../models/types.js").StageRecord} params.stage - 현재 스테이지
  * @param {import("../models/types.js").VocabularyItem[]} params.items - 스테이지 단어 목록
  * @param {import("../models/types.js").AppSettings} params.settings - 앱 설정
+ * @param {Map<string, import("../models/types.js").WordProgress>} [params.progressMap] - 기존 단어별 진도
  * @param {import("../core/speechService.js").SpeechService} params.speechService - TTS 서비스
  * @param {number} [params.decisionCooldownMs] - 빠른 더블탭 방지 쿨다운(ms, 기본값 220)
  * @param {() => number} [params.nowFn] - 현재 시각(ms) 반환 함수
@@ -16,6 +22,7 @@ const DEFAULT_DECISION_COOLDOWN_MS = 220;
  * @param {() => void} handlers.onStartQuizAfterComplete - 완료 직후 1차 퀴즈 시작 콜백
  * @param {() => void} handlers.onBackToMap - 스테이지 맵 복귀 콜백
  * @param {(message: string) => void} handlers.onSpeechWarning - TTS 오류/경고 알림 콜백
+ * @param {(progressList: import("../models/types.js").WordProgress[]) => Promise<void>} [handlers.onRecordProgress] - 카드 결정 시 진도 저장 콜백
  * @returns {() => void} 키보드 리스너 등을 해제하는 정리 함수
  */
 export function renderFlashcardView(container, params, handlers) {
@@ -27,6 +34,7 @@ export function renderFlashcardView(container, params, handlers) {
     stage,
     items,
     settings,
+    progressMap,
     speechService,
     decisionCooldownMs = DEFAULT_DECISION_COOLDOWN_MS,
     nowFn = () => performance.now(),
@@ -41,6 +49,14 @@ export function renderFlashcardView(container, params, handlers) {
   const queue = [...items];
   /** @type {Set<string>} */
   const knownIds = new Set();
+  /** @type {Map<string, import("../models/types.js").WordProgress>} */
+  const workingProgress = new Map();
+  if (progressMap instanceof Map) {
+    for (const [id, prog] of progressMap.entries()) {
+      workingProgress.set(id, { ...prog });
+    }
+  }
+  const flashcardRecordMode = settings?.flashcardRecordMode ?? "exposure";
 
   let isFlipped = false;
   let autoSpeak = true;
@@ -192,6 +208,34 @@ export function renderFlashcardView(container, params, handlers) {
 
     try {
       const current = queue.shift();
+
+      // 설정한 기록 방식에 따라 카드 결정을 진도에 반영합니다.
+      if (
+        flashcardRecordMode !== "off" &&
+        typeof handlers.onRecordProgress === "function"
+      ) {
+        const before = workingProgress.get(current.id) ?? null;
+        const updated =
+          flashcardRecordMode === "grade"
+            ? applyAnswerToProgress(
+                before,
+                current.id,
+                known,
+                undefined,
+                settings
+              )
+            : applyExposureToProgress(before, current.id);
+        workingProgress.set(current.id, updated);
+        try {
+          await handlers.onRecordProgress([updated]);
+        } catch (error) {
+          console.error("[Flashcard Progress Save Error]", error);
+          handlers.onSpeechWarning(
+            `학습 기록 저장 중 오류가 발생했습니다: ${error.message}`
+          );
+        }
+      }
+
       if (known) {
         knownIds.add(current.id);
       } else {

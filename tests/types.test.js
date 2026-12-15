@@ -31,8 +31,14 @@ export function registerTypesTests(runner) {
     const settings = createDefaultSettings();
     assertEqual(settings.firstQuizPassPercent, 80);
     assertEqual(settings.cumulativeQuizPassPercent, 80);
+    assertEqual(settings.cumulativeAllowedWrongCount, 2);
     assertEqual(settings.requireFlashcardBeforeQuiz, true);
     assertEqual(settings.cumulativeQuestionCount, 10);
+    assertEqual(settings.srsGraduationIntervalDays, 35);
+    assertEqual(settings.srsGraduationStreak, 3);
+    assertEqual(settings.srsMaintenanceIntervalDays, 60);
+    assertEqual(settings.wrongRetryIntervalDays, 1);
+    assertEqual(settings.flashcardRecordMode, "exposure");
     assertEqual(settings.quizDirection, "mixed");
     assertEqual(settings.hiddenPinHash, null);
     assertEqual(settings.hiddenPinSalt, null);
@@ -48,6 +54,10 @@ export function registerTypesTests(runner) {
     assertEqual(custom.requireFlashcardBeforeQuiz, false);
     assertEqual(custom.quizDirection, "en_to_ko");
 
+    // 구 설정처럼 정답률만 지정하면 허용 오답 수로 환산됩니다. (10문항 × 70% → 3문제까지 오답 허용)
+    const derived = createDefaultSettings({ cumulativeQuizPassPercent: 70 });
+    assertEqual(derived.cumulativeAllowedWrongCount, 3);
+
     assertThrows(
       () => createDefaultSettings({ firstQuizPassPercent: 0 }),
       RangeError
@@ -55,6 +65,26 @@ export function registerTypesTests(runner) {
     assertThrows(
       () => createDefaultSettings({ cumulativeQuizPassPercent: 101 }),
       RangeError
+    );
+    assertThrows(
+      () => createDefaultSettings({ cumulativeAllowedWrongCount: 51 }),
+      RangeError
+    );
+    assertThrows(
+      () => createDefaultSettings({ cumulativeAllowedWrongCount: -1 }),
+      RangeError
+    );
+    assertThrows(
+      () => createDefaultSettings({ srsGraduationIntervalDays: 6 }),
+      RangeError
+    );
+    assertThrows(
+      () => createDefaultSettings({ wrongRetryIntervalDays: 8 }),
+      RangeError
+    );
+    assertThrows(
+      () => createDefaultSettings({ flashcardRecordMode: "always" }),
+      TypeError
     );
     assertThrows(
       () => createDefaultSettings({ ttsRate: 2.5 }),
@@ -155,6 +185,11 @@ export function registerTypesTests(runner) {
       correctCount: 0,
       streak: 0,
       lastStudiedAt: null,
+      repetitions: 0,
+      exposures: 0,
+      intervalDays: 0,
+      dueAt: null,
+      isMastered: false,
     });
 
     assertThrows(() => createWordProgress(""), TypeError);

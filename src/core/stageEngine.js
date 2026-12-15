@@ -1,7 +1,10 @@
 import { createWordProgress } from "../models/types.js";
 
 const MIN_WORD_WEIGHT = 0.5;
+const MAX_WORD_WEIGHT = 4;
 const STREAK_WEIGHT_DECAY = 0.3;
+const SRS_INTERVAL_STEPS = [1, 3, 7, 16, 35, 60, 90, 120, 180];
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const HANGUL_SYLLABLE_START = 0xac00;
 const HANGUL_SYLLABLE_END = 0xd7a3;
@@ -221,7 +224,9 @@ export function evaluateCumulativeQuizOutcome(
   }
 
   const accuracyPercent = calculateAccuracyPercent(correctCount, totalCount);
-  const passed = accuracyPercent >= settings.cumulativeQuizPassPercent;
+  const wrongCount = totalCount - correctCount;
+  const passed =
+    wrongCount <= resolveCumulativeAllowedWrongCount(settings, totalCount);
   const effectiveFirstRate = Math.max(stage.bestFirstRate, firstRateForRun);
   const earnedStars = passed
     ? calculateStars(effectiveFirstRate, accuracyPercent, true)
@@ -265,12 +270,14 @@ export function calculateWordWeight(progress, wrongWeightMultiplier) {
     return 1.0;
   }
 
+  // 오답이 쌓일수록 완만하게 증가시키고 상한으로 특정 단어의 독주를 막습니다.
   const rawWeight =
     1.0 +
-    progress.wrongCount * wrongWeightMultiplier -
+    Math.sqrt(Math.max(0, progress.wrongCount)) * wrongWeightMultiplier -
     progress.streak * STREAK_WEIGHT_DECAY;
 
-  return Math.max(MIN_WORD_WEIGHT, Math.round(rawWeight * 10000) / 10000);
+  const clamped = Math.min(MAX_WORD_WEIGHT, Math.max(MIN_WORD_WEIGHT, rawWeight));
+  return Math.round(clamped * 10000) / 10000;
 }
 
 /**
@@ -288,7 +295,8 @@ export function pickCumulativeItems(
   progressSource,
   targetCount,
   wrongWeightMultiplier,
-  randomFn = Math.random
+  randomFn = Math.random,
+  options = {}
 ) {
   if (!Array.isArray(poolItems) || poolItems.length === 0) {
     throw new RangeError("누적 퀴즈를 출제할 이전 스테이지 단어가 없습니다.");
@@ -310,38 +318,75 @@ export function pickCumulativeItems(
     return null;
   };
 
-  const candidates = poolItems.map((item) => ({
-    item,
-    weight: calculateWordWeight(getProgress(item.id), wrongWeightMultiplier),
-  }));
+  const nowMs =
+    options && typeof options.nowMs === "number" ? options.nowMs : Date.now();
+
+  const candidates = poolItems.map((item) => {
+    const progress = getProgress(item.id);
+    const dueMs =
+      progress && typeof progress.dueAt === "string"
+        ? Date.parse(progress.dueAt)
+        : NaN;
+    return {
+      item,
+      progress,
+      weight: calculateWordWeight(progress, wrongWeightMultiplier),
+      // 신규 단어(dueAt 없음)와 파싱 불가 값은 즉시 복습 대상으로 취급합니다.
+      dueMs: Number.isNaN(dueMs) ? -Infinity : dueMs,
+    };
+  });
 
   const pickCount = Math.min(targetCount, candidates.length);
-  /** @type {import("../models/types.js").VocabularyItem[]} */
-  const selected = [];
 
-  for (let i = 0; i < pickCount; i += 1) {
-    let totalWeight = 0;
-    for (const entry of candidates) {
-      totalWeight += entry.weight;
-    }
-
-    const threshold = randomFn() * totalWeight;
-    let cumulative = 0;
-    let chosenIndex = candidates.length - 1;
-
-    for (let idx = 0; idx < candidates.length; idx += 1) {
-      cumulative += candidates[idx].weight;
-      if (cumulative >= threshold) {
-        chosenIndex = idx;
-        break;
+  /**
+   * 주어진 후보들에서 가중치 비복원 샘플링으로 문항을 뽑습니다.
+   * @param {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} pool - 후보 목록
+   * @param {number} count - 뽑을 개수
+   * @returns {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} 뽑힌 후보
+   */
+  const weightedSample = (pool, count) => {
+    const remaining = [...pool];
+    /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} */
+    const picked = [];
+    for (let i = 0; i < count && remaining.length > 0; i += 1) {
+      let totalWeight = 0;
+      for (const entry of remaining) {
+        totalWeight += entry.weight;
       }
+      const threshold = randomFn() * totalWeight;
+      let cumulative = 0;
+      let chosenIndex = remaining.length - 1;
+      for (let idx = 0; idx < remaining.length; idx += 1) {
+        cumulative += remaining[idx].weight;
+        if (cumulative >= threshold) {
+          chosenIndex = idx;
+          break;
+        }
+      }
+      picked.push(remaining[chosenIndex]);
+      remaining.splice(chosenIndex, 1);
     }
+    return picked;
+  };
 
-    selected.push(candidates[chosenIndex].item);
-    candidates.splice(chosenIndex, 1);
+  // 복습 기한이 지난 단어를 우선 출제하고, 부족하면 기한이 가장 가까운 단어부터 보충합니다.
+  const dueCandidates = candidates.filter((c) => c.dueMs <= nowMs);
+  /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} */
+  let selectedCandidates;
+
+  if (dueCandidates.length >= pickCount) {
+    selectedCandidates = weightedSample(dueCandidates, pickCount);
+  } else {
+    const futureCandidates = candidates
+      .filter((c) => c.dueMs > nowMs)
+      .sort((a, b) => a.dueMs - b.dueMs);
+    selectedCandidates = [
+      ...dueCandidates,
+      ...futureCandidates.slice(0, pickCount - dueCandidates.length),
+    ];
   }
 
-  return selected;
+  return selectedCandidates.map((c) => c.item);
 }
 
 /**
@@ -402,8 +447,8 @@ export function buildQuizQuestions(
 /**
  * 한글→영어 스펠링 타이핑 시 막히는 학생을 위한 단계별 마스킹 힌트를 생성합니다.
  * @param {string} expectedEnglish - 정답 영어 단어/관용구
- * @param {1 | 2} [hintLevel] - 1: 첫 글자 공개, 2: 단어 앞 절반 공개
- * @returns {string} 마스킹된 힌트 문자열 (예: "a _ _ _ _ _ _ (7글자)")
+ * @param {1 | 2} [hintLevel] - 1: 모음을 제외한 자음만 띄엄띄엄 공개(연속 공개 없음), 2: 단어 앞 절반 공개
+ * @returns {string} 마스킹된 힌트 문자열 (예: "b _ _ v _ (5글자)")
  * @throws {TypeError | RangeError} 입력 문자열이 비어 있거나 힌트 레벨이 유효하지 않을 때 발생
  */
 export function buildTypingHint(expectedEnglish, hintLevel = 1) {
@@ -423,8 +468,26 @@ export function buildTypingHint(expectedEnglish, hintLevel = 1) {
       return "_";
     }
 
-    const revealCount =
-      hintLevel === 1 ? 1 : Math.max(1, Math.ceil(token.length / 2));
+    // 1단계 힌트는 모음을 제외한 자음만, 연속되지 않게 띄엄띄엄 공개합니다.
+    // (예: brave -> b _ _ v _, achieve -> _ c _ _ _ v _)
+    if (hintLevel === 1) {
+      let prevRevealed = false;
+      const consonantChars = Array.from(token).map((ch) => {
+        if (ch === "-" || ch === "'") {
+          prevRevealed = false;
+          return ch;
+        }
+        if (!/[aeiou]/i.test(ch) && !prevRevealed) {
+          prevRevealed = true;
+          return ch;
+        }
+        prevRevealed = false;
+        return "_";
+      });
+      return consonantChars.join(" ");
+    }
+
+    const revealCount = Math.max(1, Math.ceil(token.length / 2));
 
     const chars = Array.from(token).map((ch, idx) => {
       if (idx < revealCount || ch === "-" || ch === "'") {
@@ -457,6 +520,24 @@ function extractPrimaryKoreanMeaning(rawKorean) {
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || firstSegment.trim();
+}
+
+/**
+ * 누적 퀴즈에서 통과 가능한 오답 수를 설정에서 결정합니다.
+ * 새 설정(cumulativeAllowedWrongCount)이 있으면 그 값을 우선하고,
+ * 구 설정처럼 필드가 없으면 기존 정답률 기준으로 문항 수에서 환산합니다.
+ * @param {import("../models/types.js").AppSettings} settings - 앱 설정
+ * @param {number} totalCount - 실제 출제된 누적 문항 수
+ * @returns {number} 허용 오답 수
+ */
+export function resolveCumulativeAllowedWrongCount(settings, totalCount) {
+  if (Number.isInteger(settings.cumulativeAllowedWrongCount)) {
+    return settings.cumulativeAllowedWrongCount;
+  }
+  return Math.max(
+    0,
+    Math.round((totalCount * (100 - settings.cumulativeQuizPassPercent)) / 100)
+  );
 }
 
 /**
@@ -699,25 +780,163 @@ export function gradeKoreanAnswer(userInput, expectedKorean) {
  * @param {string} [studiedAtIso] - 학습 시각 ISO 문자열
  * @returns {import("../models/types.js").WordProgress} 갱신된 새 WordProgress 객체
  */
+/**
+ * SRS 관련 설정을 기본값으로 보완합니다. 설정 객체가 없거나 필드가 누락된 경우에도 동작합니다.
+ * @param {import("../models/types.js").AppSettings | null | undefined} settings - 앱 설정
+ * @returns {{ graduationIntervalDays: number, graduationStreak: number, maintenanceIntervalDays: number, wrongRetryIntervalDays: number }} 보완된 SRS 설정
+ */
+export function resolveSrsSettings(settings) {
+  return {
+    graduationIntervalDays:
+      settings && Number.isInteger(settings.srsGraduationIntervalDays)
+        ? settings.srsGraduationIntervalDays
+        : 35,
+    graduationStreak:
+      settings && Number.isInteger(settings.srsGraduationStreak)
+        ? settings.srsGraduationStreak
+        : 3,
+    maintenanceIntervalDays:
+      settings && Number.isInteger(settings.srsMaintenanceIntervalDays)
+        ? settings.srsMaintenanceIntervalDays
+        : 60,
+    wrongRetryIntervalDays:
+      settings && Number.isInteger(settings.wrongRetryIntervalDays)
+        ? settings.wrongRetryIntervalDays
+        : 1,
+  };
+}
+
+/**
+ * 구 기록처럼 SRS 필드가 없는 진도를 기본값으로 보완합니다.
+ * @param {import("../models/types.js").WordProgress} progress - 기존 진도
+ * @returns {import("../models/types.js").WordProgress} 보완된 진도 객체
+ */
+function normalizeProgressFields(progress) {
+  const fallback = createWordProgress(progress.itemId);
+  return {
+    ...fallback,
+    ...progress,
+    repetitions:
+      Number.isInteger(progress.repetitions)
+        ? progress.repetitions
+        : (progress.correctCount ?? 0) + (progress.wrongCount ?? 0),
+    exposures: Number.isInteger(progress.exposures)
+      ? progress.exposures
+      : (Number.isInteger(progress.repetitions)
+          ? progress.repetitions
+          : (progress.correctCount ?? 0) + (progress.wrongCount ?? 0)),
+    intervalDays: Number.isFinite(progress.intervalDays)
+      ? progress.intervalDays
+      : 0,
+    dueAt:
+      progress.dueAt === undefined
+        ? (progress.lastStudiedAt ?? null)
+        : progress.dueAt,
+    isMastered: Boolean(progress.isMastered),
+  };
+}
+
+/**
+ * 현재 간격보다 큰 다음 SRS 간격(일)을 반환합니다.
+ * @param {number} currentIntervalDays - 현재 간격
+ * @returns {number} 다음 간격
+ */
+function getNextIntervalDays(currentIntervalDays) {
+  const next = SRS_INTERVAL_STEPS.find((step) => step > currentIntervalDays);
+  return next ?? SRS_INTERVAL_STEPS[SRS_INTERVAL_STEPS.length - 1];
+}
+
+/**
+ * 퀴즈 답변 결과를 바탕으로 SRS 진도를 갱신한 새 WordProgress 객체를 반환합니다.
+ * 정답이면 간격이 늘어나고, 졸업 기준을 충족하면 유지 복습 간격으로 전환됩니다.
+ * 오답이면 간격이 초기화되고 설정된 재출제 간격 뒤에 다시 복습 대상이 됩니다.
+ * @param {import("../models/types.js").WordProgress | null | undefined} currentProgress - 기존 진도 (없으면 초기화)
+ * @param {string} itemId - 단어 ID
+ * @param {boolean} isCorrect - 정답 여부
+ * @param {string} [studiedAtIso] - 학습 시각 ISO 문자열
+ * @param {import("../models/types.js").AppSettings | null} [settings] - SRS 설정이 담긴 앱 설정
+ * @returns {import("../models/types.js").WordProgress} 갱신된 새 WordProgress 객체
+ */
 export function applyAnswerToProgress(
   currentProgress,
   itemId,
   isCorrect,
-  studiedAtIso = new Date().toISOString()
+  studiedAtIso = new Date().toISOString(),
+  settings = null
 ) {
-  const base = currentProgress
-    ? { ...currentProgress }
-    : createWordProgress(itemId);
-
   if (typeof isCorrect !== "boolean") {
     throw new TypeError("isCorrect는 boolean이어야 합니다.");
   }
+
+  const base = currentProgress
+    ? normalizeProgressFields(currentProgress)
+    : createWordProgress(itemId);
+  const srs = resolveSrsSettings(settings);
+  const studiedMs = Date.parse(studiedAtIso);
+  const baseMs = Number.isNaN(studiedMs) ? Date.now() : studiedMs;
+
+  const streak = isCorrect ? base.streak + 1 : 0;
+  /** @type {number} */
+  let intervalDays;
+  /** @type {boolean} */
+  let isMastered = base.isMastered;
+
+  if (!isCorrect) {
+    isMastered = false;
+    intervalDays = 0;
+  } else if (base.isMastered) {
+    intervalDays = srs.maintenanceIntervalDays;
+  } else {
+    const nextInterval = getNextIntervalDays(base.intervalDays);
+    if (
+      nextInterval >= srs.graduationIntervalDays &&
+      streak >= srs.graduationStreak
+    ) {
+      isMastered = true;
+      intervalDays = srs.maintenanceIntervalDays;
+    } else {
+      intervalDays = nextInterval;
+    }
+  }
+
+  const dueMs = isCorrect
+    ? baseMs + intervalDays * DAY_MS
+    : baseMs + srs.wrongRetryIntervalDays * DAY_MS;
 
   return {
     itemId: base.itemId,
     wrongCount: isCorrect ? base.wrongCount : base.wrongCount + 1,
     correctCount: isCorrect ? base.correctCount + 1 : base.correctCount,
-    streak: isCorrect ? base.streak + 1 : 0,
+    streak,
     lastStudiedAt: studiedAtIso,
+    repetitions: base.repetitions + 1,
+    exposures: base.exposures + 1,
+    intervalDays,
+    dueAt: new Date(dueMs).toISOString(),
+    isMastered,
+  };
+}
+
+/**
+ * 플래시카드 노출을 진도에 기록합니다. 노출 횟수와 마지막 학습 시각만 갱신하고
+ * 간격·기한·연속 정답은 바꾸지 않습니다.
+ * @param {import("../models/types.js").WordProgress | null | undefined} currentProgress - 기존 진도 (없으면 초기화)
+ * @param {string} itemId - 단어 ID
+ * @param {string} [studiedAtIso] - 학습 시각 ISO 문자열
+ * @returns {import("../models/types.js").WordProgress} 갱신된 새 WordProgress 객체
+ */
+export function applyExposureToProgress(
+  currentProgress,
+  itemId,
+  studiedAtIso = new Date().toISOString()
+) {
+  const base = currentProgress
+    ? normalizeProgressFields(currentProgress)
+    : createWordProgress(itemId);
+
+  return {
+    ...base,
+    lastStudiedAt: studiedAtIso,
+    exposures: base.exposures + 1,
   };
 }

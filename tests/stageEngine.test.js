@@ -1,5 +1,6 @@
 import {
   applyAnswerToProgress,
+  applyExposureToProgress,
   buildKoreanTypingHint,
   buildQuizQuestions,
   buildTypingHint,
@@ -214,7 +215,8 @@ export function registerStageEngineTests(runner) {
     };
 
     assertEqual(calculateWordWeight(cleanProgress, 2.5), 1.0);
-    assertEqual(calculateWordWeight(wrongProgress, 2.5), 16.0);
+    // 제곱근 증가 + 상한 4로 특정 단어의 독주를 막습니다.
+    assertEqual(calculateWordWeight(wrongProgress, 2.5), 4.0);
     assertEqual(calculateWordWeight(masteredProgress, 2.5), 0.5);
 
     const pool = [];
@@ -265,11 +267,11 @@ export function registerStageEngineTests(runner) {
     }
 
     assertTrue(
-      hardPickedCount >= 160,
-      `오답 단어는 200회 중 최소 160회 이상 뽑혀야 함 (실제: ${hardPickedCount})`
+      hardPickedCount >= 120,
+      `오답 단어는 200회 중 최소 120회 이상 뽑혀야 함 (실제: ${hardPickedCount})`
     );
     assertTrue(
-      hardPickedCount > clean1PickedCount * 3,
+      hardPickedCount > clean1PickedCount * 2,
       `오답 단어(${hardPickedCount})가 일반 단어(${clean1PickedCount})보다 훨씬 자주 등장해야 함`
     );
   });
@@ -342,12 +344,43 @@ export function registerStageEngineTests(runner) {
     assertEqual(blankRes.isCorrect, false);
   });
 
+  runner.test("evaluateCumulativeQuizOutcome: 허용 오답 수 기준 판정", () => {
+    const stage = createStageRecord({
+      stageNumber: 2,
+      dayNumber: 1,
+      stageIndexInDay: 2,
+      itemIds: ["w1"],
+      isUnlocked: true,
+    });
+    const settings = createDefaultSettings({
+      cumulativeAllowedWrongCount: 10,
+    });
+
+    // 100문제 중 10문제까지는 오답을 허용하고 11문제부터는 통과하지 못합니다.
+    assertEqual(
+      evaluateCumulativeQuizOutcome(stage, 90, 100, 100, settings).passed,
+      true
+    );
+    assertEqual(
+      evaluateCumulativeQuizOutcome(stage, 89, 100, 100, settings).passed,
+      false
+    );
+  });
+
   runner.test("buildTypingHint & buildKoreanTypingHint: 영어 마스킹·한국어 초성 힌트", () => {
-    assertEqual(buildTypingHint("achieve", 1), "a _ _ _ _ _ _ (7글자)");
+    // 1단계 힌트: 모음을 제외한 자음만 연속되지 않게 띄엄띄엄 공개됩니다.
+    assertEqual(buildTypingHint("calm", 1), "c _ l _ (4글자)");
+    assertEqual(buildTypingHint("brave", 1), "b _ _ v _ (5글자)");
+    assertEqual(buildTypingHint("achieve", 1), "_ c _ _ _ v _ (7글자)");
+    assertEqual(buildTypingHint("advice", 1), "_ d _ _ c _ (6글자)");
+    assertEqual(
+      buildTypingHint("describe", 1),
+      "d _ s _ r _ b _ (8글자)"
+    );
     assertEqual(buildTypingHint("achieve", 2), "a c h i _ _ _ (7글자)");
     assertEqual(
       buildTypingHint("give up", 1),
-      "g _ _ _   u _ (2단어, 6글자)"
+      "g _ v _   _ p (2단어, 6글자)"
     );
     assertEqual(buildTypingHint("a", 1), "_ (1글자)");
 
@@ -438,6 +471,105 @@ export function registerStageEngineTests(runner) {
     );
     assertEqual(afterWrong.wrongCount, 1);
     assertEqual(afterWrong.streak, 0, "오답 시 연속 정답(streak) 초기화");
+  });
+
+  runner.test("SRS: 정답 시 간격 확장·졸업 전환, 오답 시 간격 초기화 및 재출제 간격 적용", () => {
+    const settings = createDefaultSettings();
+
+    const first = applyAnswerToProgress(
+      null,
+      "w1",
+      true,
+      "2026-01-01T00:00:00.000Z",
+      settings
+    );
+    assertEqual(first.repetitions, 1);
+    assertEqual(first.exposures, 1);
+    assertEqual(first.intervalDays, 1);
+    assertEqual(first.dueAt, "2026-01-02T00:00:00.000Z");
+
+    const wrong = applyAnswerToProgress(
+      first,
+      "w1",
+      false,
+      "2026-01-02T00:00:00.000Z",
+      settings
+    );
+    assertEqual(wrong.intervalDays, 0);
+    assertEqual(wrong.isMastered, false);
+    assertEqual(wrong.dueAt, "2026-01-03T00:00:00.000Z", "기본 재출제 간격 1일");
+
+    const almostMastered = {
+      ...createWordProgress("w2"),
+      streak: 2,
+      intervalDays: 16,
+      repetitions: 8,
+      exposures: 10,
+    };
+    const graduated = applyAnswerToProgress(
+      almostMastered,
+      "w2",
+      true,
+      "2026-01-01T00:00:00.000Z",
+      settings
+    );
+    assertEqual(graduated.streak, 3);
+    assertEqual(graduated.isMastered, true, "간격 35일·연속 정답 3회로 졸업");
+    assertEqual(graduated.intervalDays, 60, "졸업 후 유지 복습 간격");
+    assertEqual(graduated.dueAt, "2026-03-02T00:00:00.000Z");
+
+    const exposed = applyExposureToProgress(
+      graduated,
+      "w2",
+      "2026-01-05T00:00:00.000Z"
+    );
+    assertEqual(exposed.exposures, 12);
+    assertEqual(exposed.repetitions, graduated.repetitions, "노출 기록은 인출 횟수를 늘리지 않음");
+    assertEqual(exposed.dueAt, graduated.dueAt, "노출 기록은 기한을 바꾸지 않음");
+  });
+
+  runner.test("pickCumulativeItems: 복습 기한이 지난 단어를 우선 출제", () => {
+    const nowMs = Date.parse("2026-01-10T00:00:00.000Z");
+    const dueItem = createVocabularyItem({
+      id: "due_word",
+      dayNumber: 1,
+      itemType: "word",
+      english: "due",
+      korean: "기한",
+    });
+    const futureItem = createVocabularyItem({
+      id: "future_word",
+      dayNumber: 1,
+      itemType: "word",
+      english: "future",
+      korean: "미래",
+    });
+    const progressMap = new Map([
+      [
+        "due_word",
+        {
+          ...createWordProgress("due_word"),
+          dueAt: "2026-01-09T00:00:00.000Z",
+        },
+      ],
+      [
+        "future_word",
+        {
+          ...createWordProgress("future_word"),
+          dueAt: "2026-01-20T00:00:00.000Z",
+        },
+      ],
+    ]);
+
+    const picked = pickCumulativeItems(
+      [futureItem, dueItem],
+      progressMap,
+      1,
+      2.5,
+      () => 0,
+      { nowMs }
+    );
+    assertEqual(picked[0].id, "due_word");
   });
 }
 

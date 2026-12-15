@@ -4,6 +4,7 @@ import {
   buildTypingHint,
   gradeKoreanAnswer,
   gradeTypingAnswer,
+  resolveCumulativeAllowedWrongCount,
 } from "../core/stageEngine.js";
 
 /**
@@ -51,10 +52,14 @@ export function renderQuizView(container, params, handlers) {
     throw new RangeError("출제할 퀴즈 문항이 없습니다.");
   }
 
-  const passThreshold =
+  const cumulativeAllowedWrongCount =
+    mode === "cumulative"
+      ? resolveCumulativeAllowedWrongCount(settings, questions.length)
+      : 0;
+  const passThresholdLabel =
     mode === "first"
-      ? settings.firstQuizPassPercent
-      : settings.cumulativeQuizPassPercent;
+      ? `${settings.firstQuizPassPercent}%`
+      : `틀려도 되는 문제 ${cumulativeAllowedWrongCount}개`;
   const modeTitle = mode === "first" ? "1차 퀴즈" : "누적 복습 퀴즈";
 
   /** @type {Map<string, import("../models/types.js").WordProgress>} */
@@ -165,7 +170,7 @@ export function renderQuizView(container, params, handlers) {
 
     const counterEl = document.createElement("span");
     counterEl.className = "status-pill";
-    counterEl.textContent = `${currentIndex + 1} / ${questions.length} (통과 기준 ${passThreshold}%)`;
+    counterEl.textContent = `${currentIndex + 1} / ${questions.length} (통과 기준 ${passThresholdLabel})`;
 
     topbar.append(exitBtn, headerTitle, counterEl);
 
@@ -248,7 +253,7 @@ export function renderQuizView(container, params, handlers) {
     spellHintBtn.type = "button";
     spellHintBtn.id = "quiz-spell-hint-btn";
     spellHintBtn.className = "btn btn-secondary";
-    spellHintBtn.textContent = isEnToKo ? "💡 초성 힌트" : "💡 첫 글자 힌트";
+    spellHintBtn.textContent = isEnToKo ? "💡 초성 힌트" : "💡 글자 힌트";
     spellHintBtn.addEventListener("click", () => {
       // 힌트는 1단계(초성/첫 글자)만 제공합니다. (절반 힌트 단계 제거)
       hintLevel = 1;
@@ -351,7 +356,9 @@ export function renderQuizView(container, params, handlers) {
       const updated = applyAnswerToProgress(
         progressBeforeQuestion,
         question.itemId,
-        isCorrect
+        isCorrect,
+        undefined,
+        settings
       );
       workingProgress.set(question.itemId, updated);
 
@@ -441,7 +448,9 @@ export function renderQuizView(container, params, handlers) {
           const correctedProgress = applyAnswerToProgress(
             progressBeforeQuestion,
             question.itemId,
-            true
+            true,
+            undefined,
+            settings
           );
           workingProgress.set(question.itemId, correctedProgress);
 
@@ -535,7 +544,7 @@ export function renderQuizView(container, params, handlers) {
     scoreSummary.style.fontWeight = "700";
     const selfNote =
       selfApprovedCount > 0 ? ` (유사 뜻 인정 ${selfApprovedCount}건 포함)` : "";
-    scoreSummary.textContent = `점수: ${correctCount} / ${questions.length} (${outcome.accuracyPercent}%) · 통과 기준 ${passThreshold}%${selfNote}`;
+    scoreSummary.textContent = `점수: ${correctCount} / ${questions.length} (${outcome.accuracyPercent}%) · 통과 기준 ${passThresholdLabel}${selfNote}`;
 
     resultCard.append(header, scoreSummary);
 
@@ -552,7 +561,7 @@ export function renderQuizView(container, params, handlers) {
     } else if (!outcome.passed) {
       const failMsg = document.createElement("div");
       failMsg.className = "error-banner";
-      failMsg.textContent = `목표 정답률(${passThreshold}%)에 도달하지 못했습니다. 틀린 단어를 확인하고 다시 도전해 보세요.`;
+      failMsg.textContent = `통과 기준(${passThresholdLabel})을 충족하지 못했습니다. 틀린 단어를 확인하고 다시 도전해 보세요.`;
       resultCard.appendChild(failMsg);
     }
 

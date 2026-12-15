@@ -7,6 +7,7 @@ import {
   setupHiddenPin,
   verifyHiddenPin,
 } from "../core/hiddenAuth.js";
+import { resolveCumulativeAllowedWrongCount } from "../core/stageEngine.js";
 import { validateAppSettings } from "../models/types.js";
 
 const CSV_TEMPLATE_TEXT = [
@@ -335,7 +336,29 @@ export function renderHiddenMenuView(container, state, handlers) {
   }
 
   let currentSettings = { ...state.settings };
-  const { stages, speechService, initialNotice = null } = state;
+  const {
+    stages,
+    speechService,
+    initialNotice = null,
+    existingDayNumbers = [],
+    progressCountByDay = {},
+    totalProgressCount,
+  } = state;
+  /** @type {Set<number>} */
+  const existingDayNumberSet = new Set(
+    Array.isArray(existingDayNumbers) ? existingDayNumbers : []
+  );
+  /** @type {Record<number, number>} */
+  const progressByDay =
+    progressCountByDay && typeof progressCountByDay === "object"
+      ? progressCountByDay
+      : {};
+  const currentProgressTotal = Number.isInteger(totalProgressCount)
+    ? totalProgressCount
+    : Object.values(progressByDay).reduce(
+        (sum, count) => sum + (Number(count) || 0),
+        0
+      );
   let isMounted = true;
 
   container.innerHTML = "";
@@ -401,12 +424,15 @@ export function renderHiddenMenuView(container, state, handlers) {
     100,
     1
   );
-  const cumPassField = createNumberField(
-    "setting-cum-pass",
-    "누적 퀴즈 통과 기준 (%)",
-    currentSettings.cumulativeQuizPassPercent,
-    1,
-    100,
+  const cumAllowedWrongField = createNumberField(
+    "setting-cum-allowed-wrong",
+    "누적 퀴즈 허용 오답 수 (문제)",
+    resolveCumulativeAllowedWrongCount(
+      currentSettings,
+      currentSettings.cumulativeQuestionCount
+    ),
+    0,
+    50,
     1
   );
   const cumCountField = createNumberField(
@@ -467,14 +493,76 @@ export function renderHiddenMenuView(container, state, handlers) {
     0.05
   );
 
+  const graduationIntervalField = createNumberField(
+    "setting-srs-graduation-interval",
+    "졸업 간격 기준 (일)",
+    currentSettings.srsGraduationIntervalDays ?? 35,
+    7,
+    90,
+    1
+  );
+  const graduationStreakField = createNumberField(
+    "setting-srs-graduation-streak",
+    "졸업 연속 정답 수",
+    currentSettings.srsGraduationStreak ?? 3,
+    1,
+    10,
+    1
+  );
+  const maintenanceIntervalField = createNumberField(
+    "setting-srs-maintenance-interval",
+    "졸업 후 유지 복습 간격 (일)",
+    currentSettings.srsMaintenanceIntervalDays ?? 60,
+    14,
+    180,
+    1
+  );
+  const wrongRetryField = createNumberField(
+    "setting-wrong-retry-days",
+    "틀린 단어 재출제까지 (일)",
+    currentSettings.wrongRetryIntervalDays ?? 1,
+    0,
+    7,
+    1
+  );
+
+  const flashcardModeGroup = document.createElement("div");
+  flashcardModeGroup.className = "field-group";
+  const flashcardModeLabel = document.createElement("label");
+  flashcardModeLabel.setAttribute("for", "setting-flashcard-record-mode");
+  flashcardModeLabel.textContent = "플래시카드 기록 방식";
+  const flashcardModeSelect = document.createElement("select");
+  flashcardModeSelect.id = "setting-flashcard-record-mode";
+  flashcardModeSelect.className = "field-select";
+  const flashcardModeOptions = [
+    { value: "exposure", label: "노출로만 기록" },
+    { value: "grade", label: "정답·오답으로 기록" },
+    { value: "off", label: "기록 안 함" },
+  ];
+  for (const opt of flashcardModeOptions) {
+    const optionEl = document.createElement("option");
+    optionEl.value = opt.value;
+    optionEl.textContent = opt.label;
+    if (opt.value === (currentSettings.flashcardRecordMode ?? "exposure")) {
+      optionEl.selected = true;
+    }
+    flashcardModeSelect.appendChild(optionEl);
+  }
+  flashcardModeGroup.append(flashcardModeLabel, flashcardModeSelect);
+
   formGrid.append(
     firstPassField.group,
-    cumPassField.group,
     cumCountField.group,
+    cumAllowedWrongField.group,
     weightField.group,
     selfApproveField.group,
     directionGroup,
-    ttsField.group
+    ttsField.group,
+    graduationIntervalField.group,
+    graduationStreakField.group,
+    maintenanceIntervalField.group,
+    wrongRetryField.group,
+    flashcardModeGroup
   );
 
   const settingsActions = document.createElement("div");
@@ -514,12 +602,39 @@ export function renderHiddenMenuView(container, state, handlers) {
     settingsStatus.hidden = true;
 
     try {
+      const cumQuestionCountValue = Number.parseInt(
+        cumCountField.input.value,
+        10
+      );
+      const cumAllowedWrongValue = Number.parseInt(
+        cumAllowedWrongField.input.value,
+        10
+      );
+      // 구 백업·구 코드와의 호환을 위해 정답률 필드도 허용 오답 수에서 맞춰 함께 저장합니다.
+      const cumPassPercentValue =
+        Number.isInteger(cumQuestionCountValue) &&
+        cumQuestionCountValue > 0 &&
+        Number.isInteger(cumAllowedWrongValue)
+          ? Math.min(
+              100,
+              Math.max(
+                1,
+                Math.round(
+                  ((cumQuestionCountValue - cumAllowedWrongValue) /
+                    cumQuestionCountValue) *
+                    100
+                )
+              )
+            )
+          : currentSettings.cumulativeQuizPassPercent;
+
       const candidate = validateAppSettings({
         ...currentSettings,
         requireFlashcardBeforeQuiz: unlockCheckbox.checked,
         firstQuizPassPercent: Number.parseInt(firstPassField.input.value, 10),
-        cumulativeQuizPassPercent: Number.parseInt(cumPassField.input.value, 10),
-        cumulativeQuestionCount: Number.parseInt(cumCountField.input.value, 10),
+        cumulativeQuizPassPercent: cumPassPercentValue,
+        cumulativeAllowedWrongCount: cumAllowedWrongValue,
+        cumulativeQuestionCount: cumQuestionCountValue,
         wrongWeightMultiplier: Number.parseFloat(weightField.input.value),
         selfApproveLimitPerQuiz: Number.parseInt(
           selfApproveField.input.value,
@@ -527,6 +642,23 @@ export function renderHiddenMenuView(container, state, handlers) {
         ),
         quizDirection: directionSelect.value,
         ttsRate: Number.parseFloat(ttsField.input.value),
+        srsGraduationIntervalDays: Number.parseInt(
+          graduationIntervalField.input.value,
+          10
+        ),
+        srsGraduationStreak: Number.parseInt(
+          graduationStreakField.input.value,
+          10
+        ),
+        srsMaintenanceIntervalDays: Number.parseInt(
+          maintenanceIntervalField.input.value,
+          10
+        ),
+        wrongRetryIntervalDays: Number.parseInt(
+          wrongRetryField.input.value,
+          10
+        ),
+        flashcardRecordMode: flashcardModeSelect.value,
       });
 
       await handlers.onSaveSettings(candidate);
@@ -615,6 +747,9 @@ export function renderHiddenMenuView(container, state, handlers) {
   csvReportBox.id = "hidden-csv-report";
   csvReportBox.hidden = true;
 
+  const csvConfirmSlot = document.createElement("div");
+  csvConfirmSlot.hidden = true;
+
   csvFileInput.addEventListener("change", async () => {
     const file = csvFileInput.files?.[0];
     if (!file) {
@@ -640,23 +775,69 @@ export function renderHiddenMenuView(container, state, handlers) {
 
       const mode =
         csvModeSelect.value === "replace_all" ? "replace_all" : "merge_by_day";
-      const saved = await handlers.onImportCsv(
-        report.items,
-        report.stages,
-        mode,
-        { encoding: report.encoding, warnings: report.warnings }
-      );
 
-      if (!isMounted) {
-        return;
+      const doImport = async () => {
+        try {
+          const saved = await handlers.onImportCsv(
+            report.items,
+            report.stages,
+            mode,
+            { encoding: report.encoding, warnings: report.warnings }
+          );
+
+          if (!isMounted) {
+            return;
+          }
+
+          const importedDayLabels = Array.from(
+            new Set(report.items.map((item) => item.dayNumber))
+          )
+            .sort((a, b) => a - b)
+            .map((dayNumber) => `Day #${dayNumber}`)
+            .join(", ");
+          setStatusBox(
+            csvReportBox,
+            report.warnings.length > 0 ? "warning" : "success",
+            `가져오기 성공! (${report.encoding.toUpperCase()} 인코딩 · 가져온 ${importedDayLabels} · 이번 파일 ${report.items.length}개 항목 → 현재 전체 ${saved.totalItems}개 단어, ${saved.totalStages}개 스테이지)`,
+            report.warnings
+          );
+        } catch (error) {
+          console.error("[CSV Import UI Error]", error);
+          if (isMounted) {
+            setStatusBox(
+              csvReportBox,
+              "error",
+              `CSV 파일 처리 중 오류가 발생했습니다: ${error.message}`
+            );
+          }
+        }
+      };
+
+      // 이미 등록된 Day를 다시 가져오면 파일에 없는 단어의 진도가 삭제될 수 있어 먼저 확인합니다.
+      const importedDays = Array.from(
+        new Set(report.items.map((item) => item.dayNumber))
+      ).sort((a, b) => a - b);
+      const overlapDays =
+        mode === "merge_by_day"
+          ? importedDays.filter((dayNumber) =>
+              existingDayNumberSet.has(dayNumber)
+            )
+          : [];
+      if (overlapDays.length === 0) {
+        await doImport();
+      } else {
+        const overlapProgress = overlapDays.reduce(
+          (sum, dayNumber) => sum + (Number(progressByDay[dayNumber]) || 0),
+          0
+        );
+        showInlineConfirm(
+          csvConfirmSlot,
+          `Day #${overlapDays.join(", #")}은(는) 이미 등록돼 있습니다. 다시 가져오면 동일한 단어의 진도 ${overlapProgress}건은 유지되지만, 파일에 없는 단어의 진도는 삭제되고 스테이지 구성이 바뀐 Day는 클리어 상태가 초기화될 수 있습니다. 계속할까요?`,
+          async () => {
+            await doImport();
+          }
+        );
       }
-
-      setStatusBox(
-        csvReportBox,
-        report.warnings.length > 0 ? "warning" : "success",
-        `가져오기 성공! (${report.encoding.toUpperCase()} 인코딩 · 이번 파일 ${report.items.length}개 항목 → 현재 전체 ${saved.totalItems}개 단어, ${saved.totalStages}개 스테이지)`,
-        report.warnings
-      );
     } catch (error) {
       console.error("[CSV Import UI Error]", error);
       if (isMounted) {
@@ -671,7 +852,14 @@ export function renderHiddenMenuView(container, state, handlers) {
     }
   });
 
-  csvCard.append(csvTitle, csvHelp, csvModeGroup, csvControls, csvReportBox);
+  csvCard.append(
+    csvTitle,
+    csvHelp,
+    csvModeGroup,
+    csvControls,
+    csvReportBox,
+    csvConfirmSlot
+  );
   stack.appendChild(csvCard);
 
   // 3. 스테이지 수동 해금
@@ -761,6 +949,9 @@ export function renderHiddenMenuView(container, state, handlers) {
   const backupRow = document.createElement("div");
   backupRow.className = "quiz-button-row";
 
+  const restoreConfirmSlot = document.createElement("div");
+  restoreConfirmSlot.hidden = true;
+
   const exportBtn = document.createElement("button");
   exportBtn.type = "button";
   exportBtn.id = "hidden-export-json-btn";
@@ -777,11 +968,29 @@ export function renderHiddenMenuView(container, state, handlers) {
         "application/json;charset=utf-8"
       );
       if (isMounted) {
-        setStatusBox(
-          dataStatus,
-          "success",
-          "전체 단어와 학습 진도를 JSON 파일로 내보냈습니다."
-        );
+        /** @type {number | null} */
+        let exportProgressCount = null;
+        try {
+          const parsedBackup = JSON.parse(jsonText);
+          if (Array.isArray(parsedBackup.wordProgress)) {
+            exportProgressCount = parsedBackup.wordProgress.length;
+          }
+        } catch {
+          // 파싱할 수 없는 백업 문자열은 기존 성공 메시지를 유지합니다.
+        }
+        if (exportProgressCount === 0) {
+          setStatusBox(
+            dataStatus,
+            "warning",
+            "진도 기록이 0건입니다. 단어와 스테이지 상태만 백업됐으니, 이 파일로 복원하면 기존 진도가 삭제됩니다."
+          );
+        } else {
+          setStatusBox(
+            dataStatus,
+            "success",
+            "전체 단어와 학습 진도를 JSON 파일로 내보냈습니다."
+          );
+        }
       }
     } catch (error) {
       console.error("[Export Backup Error]", error);
@@ -812,13 +1021,49 @@ export function renderHiddenMenuView(container, state, handlers) {
     }
     try {
       const jsonText = await file.text();
-      const summary = await handlers.onRestoreBackup(jsonText);
-      if (isMounted) {
-        setStatusBox(
-          dataStatus,
-          "success",
-          `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건)`
+
+      const doRestore = async () => {
+        try {
+          const summary = await handlers.onRestoreBackup(jsonText);
+          if (isMounted) {
+            setStatusBox(
+              dataStatus,
+              "success",
+              `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건)`
+            );
+          }
+        } catch (error) {
+          console.error("[Restore Backup Error]", error);
+          if (isMounted) {
+            setStatusBox(
+              dataStatus,
+              "error",
+              `복원 실패 (기존 데이터 유지됨): ${error.message}`
+            );
+          }
+        }
+      };
+
+      // 진도가 0건인 백업을 복원하면 현재 진도가 모두 삭제되므로 먼저 확인합니다.
+      /** @type {number | null} */
+      let backupProgressCount = null;
+      try {
+        const parsedBackup = JSON.parse(jsonText);
+        if (Array.isArray(parsedBackup.wordProgress)) {
+          backupProgressCount = parsedBackup.wordProgress.length;
+        }
+      } catch {
+        // 파싱 오류는 기존 복원 경로에서 검증 메시지로 처리합니다.
+      }
+
+      if (backupProgressCount === 0 && currentProgressTotal > 0) {
+        showInlineConfirm(
+          restoreConfirmSlot,
+          `백업 파일의 진도가 0건입니다. 복원하면 현재 진도 ${currentProgressTotal}건이 모두 삭제됩니다. 계속할까요?`,
+          doRestore
         );
+      } else {
+        await doRestore();
       }
     } catch (error) {
       console.error("[Restore Backup Error]", error);
@@ -943,6 +1188,7 @@ export function renderHiddenMenuView(container, state, handlers) {
     dataTitle,
     dataStatus,
     backupRow,
+    restoreConfirmSlot,
     pinChangeForm,
     dangerRow,
     confirmSlot

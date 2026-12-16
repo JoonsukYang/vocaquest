@@ -271,6 +271,12 @@ export function renderQuizView(container, params, handlers) {
 
     // 입력 폼 & 피드백 컨테이너
     const interactionHost = document.createElement("div");
+    const gradeLiveRegion = document.createElement("div");
+    gradeLiveRegion.id = "quiz-aria-live";
+    gradeLiveRegion.className = "sr-only";
+    gradeLiveRegion.setAttribute("role", "status");
+    gradeLiveRegion.setAttribute("aria-live", "polite");
+    gradeLiveRegion.setAttribute("aria-atomic", "true");
 
     const form = document.createElement("form");
     form.className = "quiz-form";
@@ -395,6 +401,8 @@ export function renderQuizView(container, params, handlers) {
 
       const box = document.createElement("div");
       box.className = `quiz-feedback ${isCorrect ? "correct" : "wrong"}`;
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-live", "polite");
 
       const statusTitle = document.createElement("strong");
       statusTitle.textContent = isCorrect
@@ -409,6 +417,7 @@ export function renderQuizView(container, params, handlers) {
           }`;
 
       box.append(statusTitle, answerLine);
+      gradeLiveRegion.textContent = `${statusTitle.textContent} ${answerLine.textContent}`;
 
       if (!isCorrect && submittedText) {
         const userLine = document.createElement("div");
@@ -456,6 +465,7 @@ export function renderQuizView(container, params, handlers) {
 
           box.className = "quiz-feedback correct";
           statusTitle.textContent = "유사 뜻으로 정답 인정되었습니다 ✓";
+          gradeLiveRegion.textContent = `${statusTitle.textContent} ${answerLine.textContent}`;
           // 인정 = 정답 처리이므로 정답과 동일하게 예문을 들려줍니다.
           if (question.exampleEn) {
             playAudio(question.exampleEn);
@@ -502,7 +512,7 @@ export function renderQuizView(container, params, handlers) {
       submitAnswer("", true);
     });
 
-    card.append(topbar, track, promptBox, interactionHost);
+    card.append(topbar, track, promptBox, interactionHost, gradeLiveRegion);
     container.appendChild(card);
 
     if (isEnToKo) {

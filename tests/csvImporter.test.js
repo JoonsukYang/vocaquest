@@ -5,6 +5,7 @@ import {
   decodeCsvBytes,
   importCsvBytes,
   parseCsvText,
+  shuffleArray,
   splitDaysIntoStages,
 } from "../src/core/csvImporter.js";
 import { createVocabularyItem } from "../src/models/types.js";
@@ -255,6 +256,14 @@ export function registerCsvImporterTests(runner) {
 
     const oversizedBytes = new Uint8Array(MAX_CSV_BYTES + 1);
     assertThrows(() => decodeCsvBytes(oversizedBytes), RangeError);
+  });
+
+  runner.test("shuffleArray: 통합 셔플 함수 불변성 및 원소 보존 확인", () => {
+    const original = [1, 2, 3, 4, 5];
+    const shuffled = shuffleArray(original, () => 0);
+    assertEqual(original.join(","), "1,2,3,4,5");
+    assertEqual(shuffled.length, 5);
+    assertEqual([...shuffled].sort((a, b) => a - b).join(","), "1,2,3,4,5");
   });
 
   if (typeof window !== "undefined" && typeof fetch === "function") {

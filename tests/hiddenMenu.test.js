@@ -553,6 +553,18 @@ export function registerHiddenMenuTests(runner) {
       const inlineScriptBlocks = html.match(/<script(?![^>]*\bsrc=)[^>]*>/gi);
       assertEqual(inlineScriptBlocks, null, "인라인 <script> 블록이 없어야 함");
     });
+
+    runner.test("README.md: 번호 제목(## 1.~4.) 및 코드 블록 닫힘 구조 검증", async () => {
+      const readmeRes = await fetch("../README.md");
+      assertTrue(readmeRes.ok, "README.md 응답 확인");
+      const md = await readmeRes.text();
+      assertTrue(md.includes("## 1. 초기 실행 방법"), "1번 제목 확인");
+      assertTrue(md.includes("## 2. 주요 기능"), "2번 제목 확인");
+      assertTrue(md.includes("## 3. CSV 파일 형식"), "3번 제목 확인");
+      assertTrue(md.includes("## 4. GitHub Pages에서 실행"), "4번 제목 확인");
+      const fenceCount = (md.match(/```/g) || []).length;
+      assertEqual(fenceCount % 2, 0, "모든 코드 블록 펜스가 닫혀 있어야 함");
+    });
     runner.test("PWA 정적 자산(manifest.json, SVG/PNG 아이콘, sw.js) 정상 응답 검증", async () => {
       const manifestRes = await fetch("../manifest.json");
       assertTrue(manifestRes.ok, "manifest.json 응답 확인");

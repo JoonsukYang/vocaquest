@@ -1,4 +1,5 @@
 import { createWordProgress } from "../models/types.js";
+import { shuffleArray } from "./csvImporter.js";
 
 const MIN_WORD_WEIGHT = 0.5;
 const MAX_WORD_WEIGHT = 4;
@@ -12,24 +13,6 @@ const HANGUL_CHOSEONG_LIST = [
   "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ",
   "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
 ];
-
-/**
- * 배열을 무작위 순서로 섞은 새 배열을 반환합니다.
- * @template T
- * @param {T[]} items - 원본 배열
- * @param {() => number} [randomFn] - 0 이상 1 미만 난수 함수
- * @returns {T[]} 섞인 새 배열
- */
-function shuffleCopy(items, randomFn = Math.random) {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(randomFn() * (i + 1));
-    const temp = copy[i];
-    copy[i] = copy[j];
-    copy[j] = temp;
-  }
-  return copy;
-}
 
 /**
  * 한글 음절 1글자의 초성을 추출합니다. 한글 음절이 아니면 원래 문자를 반환합니다.
@@ -418,7 +401,7 @@ export function buildQuizQuestions(
     );
   }
 
-  const shuffledItems = shuffleCopy(items, randomFn);
+  const shuffledItems = shuffleArray(items, randomFn);
 
   /** @type {import("../models/types.js").QuestionDirection[]} */
   let directions;
@@ -429,7 +412,7 @@ export function buildQuizQuestions(
     const assigned = shuffledItems.map((_, idx) =>
       (idx + (startWithKoToEn ? 0 : 1)) % 2 === 0 ? "ko_to_en" : "en_to_ko"
     );
-    directions = shuffleCopy(assigned, randomFn);
+    directions = shuffleArray(assigned, randomFn);
   }
 
   return shuffledItems.map((item, idx) => ({

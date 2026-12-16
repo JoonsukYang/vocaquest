@@ -150,13 +150,21 @@ export function renderFlashcardView(container, params, handlers) {
   shortcutHint.textContent =
     "마우스/손가락 좌우 드래그 또는 키보드 (Space: 뒤집기 · ←: 몰라요 · →: 외웠어요 · A: 발음)";
 
+  const cardLiveRegion = document.createElement("div");
+  cardLiveRegion.id = "fc-aria-live";
+  cardLiveRegion.className = "sr-only";
+  cardLiveRegion.setAttribute("role", "status");
+  cardLiveRegion.setAttribute("aria-live", "polite");
+  cardLiveRegion.setAttribute("aria-atomic", "true");
+
   wrapper.append(
     topbar,
     progressInfo,
     track,
     cardHost,
     controls,
-    shortcutHint
+    shortcutHint,
+    cardLiveRegion
   );
   container.appendChild(wrapper);
 
@@ -210,6 +218,11 @@ export function renderFlashcardView(container, params, handlers) {
     if (isFlipped) {
       hasCheckedMeaning = true;
       syncKnownAvailability();
+      if (queue[0]) {
+        cardLiveRegion.textContent = `${queue[0].english} 뜻: ${queue[0].korean}`;
+      }
+    } else if (queue[0]) {
+      cardLiveRegion.textContent = `앞면: ${queue[0].english}`;
     }
     const cardEl = cardHost.querySelector(".flashcard-card");
     if (cardEl) {
@@ -347,6 +360,7 @@ export function renderFlashcardView(container, params, handlers) {
     btnRow.append(quizBtn, mapBtn);
     doneBox.append(h2, p, btnRow);
     cardHost.appendChild(doneBox);
+    cardLiveRegion.textContent = `Stage ${stage.stageNumber} 단어 숙지를 모두 완료했습니다.`;
   }
 
   /**
@@ -546,6 +560,7 @@ export function renderFlashcardView(container, params, handlers) {
     card.addEventListener("pointercancel", endDrag);
 
     cardHost.appendChild(card);
+    cardLiveRegion.textContent = `남은 카드 ${queue.length}장 중 현재 단어: ${item.english}`;
   }
 
   unknownBtn.addEventListener("click", () => handleCardDecision(false));

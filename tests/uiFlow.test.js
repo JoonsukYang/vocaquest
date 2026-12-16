@@ -294,6 +294,10 @@ export function registerUiFlowTests(runner) {
       );
 
       // 뜻 확인 전 ArrowRight 차단
+      const liveRegion = host.querySelector("#fc-aria-live");
+      assertEqual(liveRegion.getAttribute("aria-live"), "polite");
+      assertTrue(liveRegion.textContent.includes("alpha"));
+
       window.dispatchEvent(
         new KeyboardEvent("keydown", { key: "ArrowRight", repeat: false })
       );
@@ -303,6 +307,7 @@ export function registerUiFlowTests(runner) {
 
       // 뒤집은 후 다시 앞면으로 돌려도 1회 이상 뜻을 확인했으므로 활성화 유지
       host.querySelector("#fc-flip-btn").click();
+      assertTrue(liveRegion.textContent.includes("알파"));
       assertEqual(host.querySelector("#fc-known-btn").disabled, false);
       host.querySelector("#fc-flip-btn").click();
       assertEqual(host.querySelector("#fc-known-btn").disabled, false);
@@ -310,6 +315,7 @@ export function registerUiFlowTests(runner) {
       host.querySelector("#fc-known-btn").click();
       await flushAsync();
       assertEqual(host.querySelector(".flashcard-english").textContent, "beta");
+      assertTrue(liveRegion.textContent.includes("beta"));
       assertEqual(recordedBatches.length, 1);
       assertEqual(recordedBatches[0].length, 1, "카드 1장당 해당 진도 1건만 저장");
       assertEqual(recordedBatches[0][0].itemId, items[0].id);
@@ -510,9 +516,12 @@ export function registerUiFlowTests(runner) {
 
       host.querySelector("#quiz-answer-input").value = "BRAVE";
       host.querySelector("#quiz-submit-btn").click();
-      assertTrue(
-        host.querySelector(".quiz-feedback").classList.contains("correct")
-      );
+      const feedbackBox = host.querySelector(".quiz-feedback");
+      assertTrue(feedbackBox.classList.contains("correct"));
+      assertEqual(feedbackBox.getAttribute("aria-live"), "polite");
+      const quizLive = host.querySelector("#quiz-aria-live");
+      assertEqual(quizLive.getAttribute("aria-live"), "polite");
+      assertTrue(quizLive.textContent.includes("정답입니다"));
       host.querySelector("#quiz-next-btn").click();
 
       // 2번 문항(영→한): 초성 힌트 확인 후 '모르겠음'(오답) -> 건너뛰기 시 자가 인정 버튼 미노출 확인

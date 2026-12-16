@@ -148,7 +148,7 @@ export function renderFlashcardView(container, params, handlers) {
   const shortcutHint = document.createElement("div");
   shortcutHint.className = "shortcut-hint";
   shortcutHint.textContent =
-    "마우스/손가락 좌우 드래그 또는 키보드 (Space: 뒤집기 · ←: 몰라요 · →: 외웠어요 · A: 발음)";
+    "마우스/손가락 좌우 드래그 또는 키보드 (Space: 뒤집기 · ←: 몰라요 · →: 외웠어요 · A: 발음 · E: 예문)";
 
   const cardLiveRegion = document.createElement("div");
   cardLiveRegion.id = "fc-aria-live";
@@ -568,7 +568,7 @@ export function renderFlashcardView(container, params, handlers) {
   flipBtn.addEventListener("click", () => toggleFlip());
 
   /**
-   * 키보드 단축키(Space, 좌우 화살표, A)를 처리합니다. 키를 꾹 누른 반복 이벤트는 무시합니다.
+   * 키보드 단축키(Space, 좌우 화살표, A, E)를 처리합니다. 키를 꾹 누른 반복 이벤트는 무시합니다.
    * @param {KeyboardEvent} event - 키보드 이벤트
    * @returns {void}
    */
@@ -593,6 +593,10 @@ export function renderFlashcardView(container, params, handlers) {
     } else if (event.key.toLowerCase() === "a" && queue.length > 0) {
       event.preventDefault();
       playPronunciation(queue[0].english);
+    } else if (event.key.toLowerCase() === "e" && queue.length > 0) {
+      event.preventDefault();
+      // 뒷면 '예문 듣기' 버튼과 동일하게, 예문이 없는 단어는 단어 발음으로 폴백합니다.
+      playPronunciation(queue[0].exampleEn || queue[0].english);
     }
   }
 

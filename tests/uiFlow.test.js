@@ -243,6 +243,93 @@ export function registerUiFlowTests(runner) {
     }
   });
 
+  runner.test("flashcardView: A/E 키로 단어·예문 발음 재생 (예문 없으면 단어로 폴백)", () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "brave",
+          korean: "용감한",
+          exampleEn: "He is a brave boy.",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "calm",
+          korean: "차분한",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((i) => i.id),
+        isUnlocked: true,
+      });
+
+      /** speak 호출 인자를 기록하는 스텁 SpeechService입니다. */
+      const spoken = [];
+      const speechStub = {
+        speak(text) {
+          spoken.push(text);
+          return { ok: true };
+        },
+        stop() {},
+      };
+
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items,
+          settings: createDefaultSettings(),
+          speechService: speechStub,
+          decisionCooldownMs: 0,
+        },
+        {
+          onComplete: async () => {},
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      // 렌더 직후 자동 발음(autoSpeak)으로 첫 단어가 1회 재생됩니다.
+      assertEqual(spoken.length, 1);
+      assertEqual(spoken[0], "brave");
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "A" }));
+      assertEqual(spoken.length, 2);
+      assertEqual(spoken[1], "brave", "A 키로 단어 발음을 재생해야 함");
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "e" }));
+      assertEqual(spoken.length, 3);
+      assertEqual(spoken[2], "He is a brave boy.", "E 키로 예문을 재생해야 함");
+
+      host.querySelector("#fc-unknown-btn").click();
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "calm"
+      );
+
+      // 다음 카드의 자동 발음 1회(spoken[3]) 이후 E 키를 누릅니다.
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "E" }));
+      assertEqual(spoken.length, 5);
+      assertEqual(
+        spoken[4],
+        "calm",
+        "예문이 없는 단어는 E 키 시 단어 발음으로 폴백해야 함"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
   runner.test("flashcardView: 뜻 확인 전 → 키/오른쪽 스와이프 차단 및 단건 진도만 갱신", async () => {
     const host = createMountedTestHost();
     let cleanup = () => {};

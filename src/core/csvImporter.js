@@ -304,11 +304,10 @@ export function splitDaysIntoStages(items, options = {}) {
 
     /** @type {number[]} */
     const targetSizes = [];
-    let remaining = totalCount;
+    const baseSize = Math.floor(totalCount / numStages);
+    const remainder = totalCount % numStages;
     for (let i = 0; i < numStages; i += 1) {
-      const cap = Math.min(stageSize, remaining);
-      targetSizes.push(cap);
-      remaining -= cap;
+      targetSizes.push(baseSize + (i < remainder ? 1 : 0));
     }
 
     /** @type {import("../models/types.js").VocabularyItem[][]} */

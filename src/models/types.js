@@ -68,8 +68,9 @@
  * @property {number} srsMaintenanceIntervalDays - 졸업 후 유지 복습 간격(일, 14~180)
  * @property {number} wrongRetryIntervalDays - 오답 후 재출제까지 간격(일, 0~7)
  * @property {"off" | "exposure" | "grade"} flashcardRecordMode - 플래시카드 학습 기록 방식
- * @property {string | null} hiddenPinHash - 히든 메뉴 PIN SHA-256 해시 (미설정 시 null)
+ * @property {string | null} hiddenPinHash - 히든 메뉴 PIN 해시 (미설정 시 null)
  * @property {string | null} hiddenPinSalt - 히든 메뉴 PIN 솔트 (미설정 시 null)
+ * @property {number | null} hiddenPinHashVersion - PIN 해시 버전 (미설정: null, 구 SHA-256: 1, PBKDF2: 2)
  */
 
 /**
@@ -402,6 +403,14 @@ export function validateAppSettings(settings) {
   ) {
     throw new TypeError("hiddenPinSalt는 문자열 또는 null이어야 합니다.");
   }
+  if (settings.hiddenPinHashVersion !== null) {
+    if (typeof settings.hiddenPinHashVersion !== "number" || Number.isNaN(settings.hiddenPinHashVersion)) {
+      throw new TypeError("hiddenPinHashVersion은 정수 또는 null이어야 합니다.");
+    }
+    if (!Number.isInteger(settings.hiddenPinHashVersion) || settings.hiddenPinHashVersion < 1) {
+      throw new RangeError("hiddenPinHashVersion은 1 이상의 정수 또는 null이어야 합니다.");
+    }
+  }
 
   return { ...settings };
 }
@@ -437,9 +446,27 @@ export function createDefaultSettings(overrides = {}) {
     flashcardRecordMode: "exposure",
     hiddenPinHash: null,
     hiddenPinSalt: null,
+    hiddenPinHashVersion: null,
   };
 
   const mergedSettings = { ...baseSettings, ...overrides };
+
+  // 구 PIN 설정(hiddenPinHashVersion 필드 없음)은 버전 1(SHA-256 + 솔트)로 자동 변환합니다.
+  if (
+    typeof mergedSettings.hiddenPinHash === "string" &&
+    mergedSettings.hiddenPinHash.length > 0 &&
+    typeof mergedSettings.hiddenPinSalt === "string" &&
+    mergedSettings.hiddenPinSalt.length > 0
+  ) {
+    if (
+      mergedSettings.hiddenPinHashVersion === undefined ||
+      mergedSettings.hiddenPinHashVersion === null
+    ) {
+      mergedSettings.hiddenPinHashVersion = 1;
+    }
+  } else if (mergedSettings.hiddenPinHash === null) {
+    mergedSettings.hiddenPinHashVersion = null;
+  }
 
   // 구 설정·구 백업(cumulativeAllowedWrongCount 필드 없음)은 기존 정답률 기준으로 허용 오답 수를 환산합니다.
   if (

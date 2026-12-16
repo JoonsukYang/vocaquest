@@ -343,5 +343,216 @@ export function registerDbTests(runner) {
       "상태 안내 메시지 포함"
     );
   });
+
+  runner.test("IndexedDB: saveQuizResult 단일 트랜잭션 저장 및 오류 시 롤백 보장", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const day1Report = parseCsvText(buildTestDayCsv(1));
+    await repo.importDeck(day1Report.items, day1Report.stages, {
+      mode: "replace_all",
+    });
+
+    const stage1 = await repo.getStage(1);
+    const clearedStage1 = {
+      ...stage1,
+      isFlashcardCompleted: true,
+      isFirstQuizPassed: true,
+      isCleared: true,
+      bestFirstRate: 90,
+      stars: 2,
+    };
+    const progressEntry = {
+      ...createWordProgress(stage1.itemIds[0]),
+      correctCount: 1,
+      streak: 1,
+    };
+
+    const saved = await repo.saveQuizResult([progressEntry], clearedStage1, true);
+    assertEqual(saved.savedStage.isCleared, true);
+    assertEqual(saved.unlockedNextStage.stageNumber, 2);
+    assertEqual((await repo.getStage(1)).isCleared, true);
+    assertEqual((await repo.getStage(2)).isUnlocked, true);
+    assertEqual((await repo.getWordProgress(stage1.itemIds[0])).correctCount, 1);
+
+    // stage validation 실패 시 progress도 저장되지 않아야 함
+    await assertRejects(
+      () =>
+        repo.saveQuizResult(
+          [{ ...createWordProgress(stage1.itemIds[1]), correctCount: 99 }],
+          { ...clearedStage1, stars: 9 },
+          false
+        ),
+      RangeError
+    );
+    assertEqual(await repo.getWordProgress(stage1.itemIds[1]), null);
+    repo.close();
+  });
+
+  runner.test("IndexedDB: 백업 검증 강화 (itemIds 참조 무결성, rate 0~100, stars 0~3, stageNumber 중복 차단)", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const report = parseCsvText(buildTestDayCsv(1));
+    await repo.importDeck(report.items, report.stages, { mode: "replace_all" });
+
+    // 1. rate > 100 차단
+    await assertRejects(
+      () =>
+        repo.importBackupJson({
+          version: 1,
+          vocabularyItems: report.items,
+          stages: [{ ...report.stages[0], bestFirstRate: 101 }],
+          wordProgress: [],
+        }),
+      RangeError
+    );
+
+    // 2. stars > 3 차단
+    await assertRejects(
+      () =>
+        repo.importBackupJson({
+          version: 1,
+          vocabularyItems: report.items,
+          stages: [{ ...report.stages[0], stars: 4 }],
+          wordProgress: [],
+        }),
+      RangeError
+    );
+
+    // 3. stageNumber 중복 차단
+    await assertRejects(
+      () =>
+        repo.importBackupJson({
+          version: 1,
+          vocabularyItems: report.items,
+          stages: [
+            report.stages[0],
+            { ...report.stages[1], stageNumber: report.stages[0].stageNumber },
+          ],
+          wordProgress: [],
+        }),
+      RangeError
+    );
+
+    // 4. 존재하지 않는 itemId 참조 차단
+    await assertRejects(
+      () =>
+        repo.importBackupJson({
+          version: 1,
+          vocabularyItems: report.items,
+          stages: [{ ...report.stages[0], itemIds: ["missing-item-id"] }],
+          wordProgress: [],
+        }),
+      RangeError
+    );
+
+    // 실패 후에도 기존 DB 데이터 유지
+    assertEqual((await repo.getAllVocabularyItems()).length, 30);
+    repo.close();
+  });
+
+  runner.test("IndexedDB: 스테이지 상태 승계는 stageIndex가 아닌 실제 itemIds 집합 기준, 구성 변경 스테이지 초기화", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+
+    const csv = [
+      "day,type,english,korean",
+      "1,word,alpha,알파",
+      "1,word,beta,베타",
+      "1,word,gamma,감마",
+      "1,word,delta,델타",
+    ].join("\n");
+    const initial = parseCsvText(csv, {
+      stageSize: 2,
+      shuffleFn: (arr) => [...arr],
+    });
+    await repo.importDeck(initial.items, initial.stages, {
+      mode: "merge_by_day",
+    });
+
+    // Stage 1(alpha, beta)을 클리어, Stage 2(gamma, delta)는 미클리어 상태로 만듦
+    const s1 = await repo.getStage(1);
+    await repo.saveStageAndUnlockNext(
+      {
+        ...s1,
+        isFlashcardCompleted: true,
+        isFirstQuizPassed: true,
+        isCleared: true,
+        bestFirstRate: 100,
+        stars: 3,
+      },
+      true
+    );
+
+    // Case A: gamma -> epsilon 변경으로 Stage 2 구성만 바뀌고 Stage 1(alpha, beta) 구성은 유지된 경우
+    const modifiedCsv = csv.replace("1,word,gamma,감마", "1,word,epsilon,입실론");
+    const modified = parseCsvText(modifiedCsv, {
+      stageSize: 2,
+      shuffleFn: (arr) => [...arr],
+    });
+    await repo.importDeck(modified.items, modified.stages, {
+      mode: "merge_by_day",
+    });
+
+    const afterModified = await repo.getAllStages();
+    assertEqual(afterModified[0].isCleared, true, "구성이 동일한 Stage 1은 클리어 상태 승계");
+    assertEqual(afterModified[0].stars, 3);
+    assertEqual(afterModified[1].isCleared, false, "구성이 바뀐 Stage 2는 초기화");
+    assertEqual(afterModified[1].isFlashcardCompleted, false);
+
+    // Case B: stageIndexInDay 순서가 바뀌어도(Stage 1 <-> Stage 2) 실제 itemIds 집합 기준으로 상태 승계
+    const swapped = parseCsvText(modifiedCsv, {
+      stageSize: 2,
+      shuffleFn: (arr) => [...arr],
+    });
+    const swappedStages = [
+      { ...swapped.stages[1], stageIndexInDay: 1, stageNumber: 1 },
+      { ...swapped.stages[0], stageIndexInDay: 2, stageNumber: 2 },
+    ];
+    await repo.importDeck(swapped.items, swappedStages, {
+      mode: "merge_by_day",
+      preserveUnchangedDayStages: false,
+    });
+    const afterSwap = await repo.getAllStages();
+    assertEqual(afterSwap[0].isCleared, false, "stageIndex 1로 이동한 미클리어 집합은 미클리어 유지");
+    assertEqual(afterSwap[1].isCleared, true, "stageIndex 2로 이동한 alpha/beta 집합은 클리어 승계");
+    assertEqual(afterSwap[1].stars, 3);
+
+    repo.close();
+  });
+
+  runner.test("IndexedDB: 구 설정 및 구 PIN 해시 버전 누락 백업 자동 변환", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    const report = parseCsvText(buildTestDayCsv(1));
+
+    const legacySettings = {
+      id: "global",
+      requireFlashcardBeforeQuiz: true,
+      firstQuizPassPercent: 80,
+      cumulativeQuizPassPercent: 70,
+      cumulativeQuestionCount: 10,
+      wrongWeightMultiplier: 2.5,
+      quizDirection: "mixed",
+      selfApproveLimitPerQuiz: 2,
+      ttsRate: 0.95,
+      hiddenPinHash: "b".repeat(64),
+      hiddenPinSalt: "00112233445566778899aabbccddeeff",
+    };
+
+    await repo.importBackupJson({
+      version: 1,
+      vocabularyItems: report.items,
+      stages: report.stages,
+      wordProgress: [],
+      settings: legacySettings,
+    });
+
+    const loaded = await repo.getSettings();
+    assertEqual(loaded.hiddenPinHashVersion, 1);
+    assertEqual(loaded.cumulativeAllowedWrongCount, 3);
+    repo.close();
+  });
 }
 

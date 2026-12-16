@@ -513,15 +513,26 @@ export function renderQuizView(container, params, handlers) {
 
   /**
    * 퀴즈 종료 후 진도와 스테이지 결과를 저장하고 결과 요약 화면을 렌더링합니다.
+   * 저장 실패 시 점수와 진도를 유지한 채 재시도 버튼을 표시합니다.
    * @returns {Promise<void>}
    */
   async function finishQuiz() {
-    const outcome = await handlers.onQuizFinished({
-      correctCount,
-      totalCount: questions.length,
-      updatedProgressList: getAnsweredProgressList(),
-      wrongQuestions,
-    });
+    let outcome;
+    try {
+      outcome = await handlers.onQuizFinished({
+        correctCount,
+        totalCount: questions.length,
+        updatedProgressList: getAnsweredProgressList(),
+        wrongQuestions,
+      });
+    } catch (error) {
+      console.error("[Quiz Finish Save Error]", error);
+      if (isDisposed) {
+        return;
+      }
+      renderSaveErrorScreen(error);
+      return;
+    }
 
     if (isDisposed) {
       return;
@@ -651,6 +662,58 @@ export function renderQuizView(container, params, handlers) {
 
     resultCard.appendChild(actions);
     container.appendChild(resultCard);
+  }
+
+  /**
+   * 퀴즈 완료 저장 실패 시 재시도 버튼을 포함한 오류 화면을 렌더링합니다.
+   * @param {Error} error - 저장 실패 예외
+   * @returns {void}
+   */
+  function renderSaveErrorScreen(error) {
+    container.innerHTML = "";
+
+    const errorCard = document.createElement("section");
+    errorCard.className = "card quiz-container";
+
+    const header = document.createElement("h2");
+    header.style.margin = "0";
+    header.textContent = `${modeTitle} 결과 저장 실패`;
+
+    const errorBanner = document.createElement("div");
+    errorBanner.id = "quiz-save-error-banner";
+    errorBanner.className = "error-banner";
+    errorBanner.setAttribute("role", "alert");
+    errorBanner.textContent = `학습 진도와 스테이지 상태를 저장하지 못했습니다: ${error?.message ?? "알 수 없는 오류"}`;
+
+    const hint = document.createElement("p");
+    hint.style.margin = "0";
+    hint.style.fontSize = "14px";
+    hint.style.color = "var(--text-secondary)";
+    hint.textContent = `이번 퀴즈 점수(${correctCount} / ${questions.length})는 화면에 유지되고 있습니다. 아래 버튼으로 저장을 다시 시도해 주세요.`;
+
+    const actions = document.createElement("div");
+    actions.className = "quiz-button-row";
+
+    const retrySaveBtn = document.createElement("button");
+    retrySaveBtn.type = "button";
+    retrySaveBtn.id = "quiz-save-retry-btn";
+    retrySaveBtn.className = "btn btn-primary";
+    retrySaveBtn.textContent = "저장 다시 시도";
+    retrySaveBtn.addEventListener("click", async () => {
+      retrySaveBtn.disabled = true;
+      await finishQuiz();
+    });
+
+    const mapBtn = document.createElement("button");
+    mapBtn.type = "button";
+    mapBtn.id = "quiz-save-map-btn";
+    mapBtn.className = "btn btn-secondary";
+    mapBtn.textContent = "스테이지 맵으로";
+    mapBtn.addEventListener("click", () => handlers.onBackToMap());
+
+    actions.append(retrySaveBtn, mapBtn);
+    errorCard.append(header, errorBanner, hint, actions);
+    container.appendChild(errorCard);
   }
 
   renderQuestion();

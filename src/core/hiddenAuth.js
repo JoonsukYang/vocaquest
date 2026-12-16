@@ -3,6 +3,7 @@ import { validateAppSettings } from "../models/types.js";
 const MIN_PIN_LENGTH = 4;
 const MAX_PIN_LENGTH = 32;
 const DEFAULT_SALT_BYTES = 16;
+export const PIN_HASH_VERSION_SHA256 = 1;
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -279,6 +280,7 @@ export async function setupHiddenPin(
     ...settings,
     hiddenPinSalt: salt,
     hiddenPinHash: hash,
+    hiddenPinHashVersion: PIN_HASH_VERSION_SHA256,
   });
 }
 
@@ -304,6 +306,11 @@ export async function verifyHiddenPin(
       verified: false,
       reason: "암호를 입력해 주세요.",
     };
+  }
+
+  const hashVersion = settings.hiddenPinHashVersion ?? PIN_HASH_VERSION_SHA256;
+  if (hashVersion !== PIN_HASH_VERSION_SHA256) {
+    throw new RangeError(`지원하지 않는 PIN 해시 버전입니다: ${String(hashVersion)}`);
   }
 
   const computedHash = await hashPinWithSalt(
@@ -347,6 +354,7 @@ export async function changeHiddenPin(
     ...settings,
     hiddenPinSalt: newSalt,
     hiddenPinHash: newHash,
+    hiddenPinHashVersion: PIN_HASH_VERSION_SHA256,
   });
 }
 

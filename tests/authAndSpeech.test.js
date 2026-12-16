@@ -150,7 +150,16 @@ export function registerAuthAndSpeechTests(runner) {
     const defaults = createDefaultSettings();
     const configured = await setupHiddenPin(defaults, "4829", lanHttpCrypto);
     assertEqual(isPinConfigured(configured), true);
+    assertEqual(configured.hiddenPinHashVersion, 1);
     assertEqual(configured.hiddenPinHash.length, 64);
+
+    // 구 설정(hiddenPinHashVersion 필드 없음)도 v1 SHA-256으로 검증 가능해야 함
+    const legacySettings = { ...configured };
+    delete legacySettings.hiddenPinHashVersion;
+    assertEqual(
+      (await verifyHiddenPin(legacySettings, "4829", lanHttpCrypto)).verified,
+      true
+    );
 
     assertEqual(
       (await verifyHiddenPin(configured, "0000", lanHttpCrypto)).verified,

@@ -311,6 +311,108 @@ export function registerHiddenMenuTests(runner) {
         host.remove();
       }
     });
+
+    runner.test("hiddenMenuView: 전체 교체·백업 복원 전 공통 확인창 건수 미리보기 표시 및 확인 후 실행", async () => {
+      const host = createMountedHost();
+      let cleanup = () => {};
+
+      try {
+        let importCalls = 0;
+        let restoreCalls = 0;
+        const stage1 = createStageRecord({
+          stageNumber: 1,
+          dayNumber: 1,
+          stageIndexInDay: 1,
+          itemIds: ["w1", "w2"],
+          isUnlocked: true,
+        });
+
+        cleanup = renderHiddenMenuView(
+          host,
+          {
+            settings: createDefaultSettings(),
+            stages: [stage1],
+            totalItemCount: 2,
+            totalProgressCount: 1,
+            speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+          },
+          {
+            onSaveSettings: async () => {},
+            onImportCsv: async (items) => {
+              importCalls += 1;
+              return { totalItems: items.length, totalStages: 1 };
+            },
+            onUnlockStage: async () => {},
+            onExportBackup: async () => "{}",
+            onRestoreBackup: async () => {
+              restoreCalls += 1;
+              return { itemCount: 3, stageCount: 1, progressCount: 2 };
+            },
+            onResetSample: async () => {},
+            onClearAll: async () => {},
+            onBackToMap: () => {},
+          }
+        );
+
+        // 1. 전체 교체(replace_all) 선택 후 CSV 업로드 시 확인 전까지 실행되지 않고 건수 미리보기 노출
+        const modeSelect = host.querySelector("#csv-import-mode");
+        modeSelect.value = "replace_all";
+        const fileInput = host.querySelector("#hidden-csv-file-input");
+        const csvDt = new DataTransfer();
+        csvDt.items.add(
+          new File(
+            ["day,type,english,korean\n1,word,apple,사과\n1,word,book,책\n1,word,cat,고양이"],
+            "replace.csv",
+            { type: "text/csv" }
+          )
+        );
+        fileInput.files = csvDt.files;
+        fileInput.dispatchEvent(new Event("change"));
+        await flushAsync();
+
+        assertEqual(importCalls, 0, "확인 전에는 전체 교체가 실행되면 안 됨");
+        const csvConfirmSlot = host.querySelector("#hidden-csv-confirm-slot");
+        assertEqual(csvConfirmSlot.hidden, false);
+        assertTrue(csvConfirmSlot.textContent.includes("단어 2개"));
+        assertTrue(csvConfirmSlot.textContent.includes("단어 3개"));
+        csvConfirmSlot.querySelector(".btn-danger").click();
+        await flushAsync();
+        assertEqual(importCalls, 1, "확인 클릭 후 전체 교체 실행");
+
+        // 2. 백업 복원 시 확인 전까지 실행되지 않고 건수 미리보기 노출
+        const restoreInput = host.querySelector("#hidden-restore-json-input");
+        const backupDt = new DataTransfer();
+        backupDt.items.add(
+          new File(
+            [
+              JSON.stringify({
+                version: 1,
+                vocabularyItems: [{}, {}, {}],
+                stages: [{}],
+                wordProgress: [{}, {}],
+              }),
+            ],
+            "backup.json",
+            { type: "application/json" }
+          )
+        );
+        restoreInput.files = backupDt.files;
+        restoreInput.dispatchEvent(new Event("change"));
+        await flushAsync();
+
+        assertEqual(restoreCalls, 0, "확인 전에는 복원이 실행되면 안 됨");
+        const restoreSlot = host.querySelector("#hidden-restore-confirm-slot");
+        assertEqual(restoreSlot.hidden, false);
+        assertTrue(restoreSlot.textContent.includes("단어 3개"));
+        assertTrue(restoreSlot.textContent.includes("진도 2건"));
+        restoreSlot.querySelector(".btn-danger").click();
+        await flushAsync();
+        assertEqual(restoreCalls, 1, "확인 클릭 후 복원 실행");
+      } finally {
+        cleanup();
+        host.remove();
+      }
+    });
   }
 
   if (isCryptoAvailable()) {

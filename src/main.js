@@ -242,6 +242,7 @@ function openHiddenMenu(initialNotice = null) {
       ).sort((a, b) => a - b),
       progressCountByDay,
       totalProgressCount: appState.progressMap.size,
+      totalItemCount: appState.itemsById.size,
     },
     {
       onSaveSettings: async (newSettings) => {
@@ -473,7 +474,6 @@ function startFirstQuiz(stageNumber) {
           totalCount,
           updatedProgressList,
         }) => {
-          await repo.saveWordProgressBatch(updatedProgressList);
           const latestStage =
             appState.stages.find((s) => s.stageNumber === stageNumber) ?? stage;
           const outcome = evaluateFirstQuizOutcome(
@@ -483,7 +483,8 @@ function startFirstQuiz(stageNumber) {
             hasPreviousClearedStages,
             appState.settings
           );
-          await repo.saveStageAndUnlockNext(
+          await repo.saveQuizResult(
+            updatedProgressList,
             outcome.updatedStage,
             outcome.shouldUnlockNextStage
           );
@@ -587,7 +588,6 @@ function startCumulativeQuiz(stageNumber) {
           totalCount,
           updatedProgressList,
         }) => {
-          await repo.saveWordProgressBatch(updatedProgressList);
           const latestStage =
             appState.stages.find((s) => s.stageNumber === stageNumber) ?? stage;
           const outcome = evaluateCumulativeQuizOutcome(
@@ -597,7 +597,8 @@ function startCumulativeQuiz(stageNumber) {
             latestStage.bestFirstRate,
             appState.settings
           );
-          await repo.saveStageAndUnlockNext(
+          await repo.saveQuizResult(
+            updatedProgressList,
             outcome.updatedStage,
             outcome.shouldUnlockNextStage
           );

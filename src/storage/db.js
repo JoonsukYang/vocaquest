@@ -160,11 +160,19 @@ function validateStageRecord(raw) {
     }
   }
 
-  const numberFields = ["bestFirstRate", "bestCumulativeRate", "stars"];
-  for (const field of numberFields) {
-    if (typeof s[field] !== "number" || Number.isNaN(s[field]) || s[field] < 0) {
-      throw new RangeError(`stage.${field}는 0 이상의 숫자여야 합니다.`);
+  const rateFields = ["bestFirstRate", "bestCumulativeRate"];
+  for (const field of rateFields) {
+    if (
+      typeof s[field] !== "number" ||
+      !Number.isFinite(s[field]) ||
+      s[field] < 0 ||
+      s[field] > 100
+    ) {
+      throw new RangeError(`stage.${field}는 0~100 사이의 숫자여야 합니다.`);
     }
+  }
+  if (!Number.isInteger(s.stars) || s.stars < 0 || s.stars > 3) {
+    throw new RangeError("stage.stars는 0~3 사이의 정수여야 합니다.");
   }
 
   return {
@@ -307,6 +315,17 @@ function areItemIdSetsEqual(a, b) {
     }
   }
   return true;
+}
+
+/**
+ * 스테이지의 소속 Day와 실제 itemIds 집합을 정규화된 매칭 키로 직렬화합니다.
+ * @param {number} dayNumber - Day 번호
+ * @param {string[]} itemIds - 스테이지에 배정된 itemIds 배열
+ * @returns {string} Day 번호와 정렬된 고유 ID 집합 키
+ */
+function buildStageItemSetKey(dayNumber, itemIds) {
+  const uniqueSortedIds = Array.from(new Set(itemIds)).sort();
+  return `${dayNumber}::${uniqueSortedIds.join("\0")}`;
 }
 
 /**
@@ -571,6 +590,69 @@ export class VocaRepository {
   }
 
   /**
+   * 퀴즈 완료 시 단어별 진도와 스테이지 상태(및 다음 스테이지 해금)를 단일 트랜잭션으로 저장합니다.
+   * 중간 실패 시 부분 저장 없이 전체가 롤백됩니다.
+   * @param {import("../models/types.js").WordProgress[]} progressList - 저장할 진도 배열
+   * @param {import("../models/types.js").StageRecord} updatedStage - 갱신할 스테이지
+   * @param {boolean} shouldUnlockNext - 다음 스테이지 해금 여부
+   * @returns {Promise<{
+   *   savedStage: import("../models/types.js").StageRecord,
+   *   unlockedNextStage: import("../models/types.js").StageRecord | null
+   * }>} 저장 결과
+   */
+  async saveQuizResult(progressList, updatedStage, shouldUnlockNext) {
+    if (!Array.isArray(progressList)) {
+      throw new TypeError("progressList는 배열이어야 합니다.");
+    }
+
+    const validatedProgress = progressList.map((entry) =>
+      validateWordProgress(entry)
+    );
+    const validatedStage = validateStageRecord(updatedStage);
+    const db = await this.ensureOpen();
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORES.PROGRESS, STORES.STAGES], "readwrite");
+      const progressStore = tx.objectStore(STORES.PROGRESS);
+      const stageStore = tx.objectStore(STORES.STAGES);
+
+      /** @type {import("../models/types.js").StageRecord | null} */
+      let unlockedNextStage = null;
+
+      tx.oncomplete = () =>
+        resolve({
+          savedStage: validatedStage,
+          unlockedNextStage,
+        });
+      tx.onerror = () => {
+        const reason = tx.error?.message ?? "트랜잭션 오류";
+        reject(new Error(`퀴즈 결과 저장 실패: ${reason}`));
+      };
+      tx.onabort = () => {
+        const reason = tx.error?.message ?? "트랜잭션 중단";
+        reject(new Error(`퀴즈 결과 저장 중단: ${reason}`));
+      };
+
+      for (const progress of validatedProgress) {
+        progressStore.put(progress);
+      }
+      stageStore.put(validatedStage);
+
+      if (shouldUnlockNext) {
+        const nextReq = stageStore.get(validatedStage.stageNumber + 1);
+        nextReq.onsuccess = () => {
+          const nextStage = nextReq.result;
+          if (nextStage && !nextStage.isUnlocked) {
+            const updatedNext = { ...nextStage, isUnlocked: true };
+            stageStore.put(updatedNext);
+            unlockedNextStage = updatedNext;
+          }
+        };
+      }
+    });
+  }
+
+  /**
    * 모든 단어의 학습 진도를 Map으로 조회합니다.
    * @returns {Promise<Map<string, import("../models/types.js").WordProgress>>} itemId 기준 진도 Map
    */
@@ -753,50 +835,103 @@ export class VocaRepository {
         });
       }
 
-      // Day 구성이 그대로면 기존 스테이지의 클리어·해금 상태를 새 스테이지에 승계합니다.
-      // 스테이지 배정은 셔플되므로 순번이 아닌 Day 전체 집합 동일 기준으로 판단합니다.
+      // 기존 Day의 스테이지 배정·클리어 상태를 보존하고, 새로 가져오거나 구성이 바뀐 스테이지는
+      // stageIndexInDay가 아닌 실제 itemIds 집합 기준으로 상태를 승계합니다.
+      const preserveUnchangedDayStages = options.preserveUnchangedDayStages !== false;
+      /** @type {Map<number, import("../models/types.js").StageRecord[]>} */
+      const existingStagesByDay = new Map();
       /** @type {Map<string, import("../models/types.js").StageRecord>} */
-      const existingStageByDayIndex = new Map(
-        existingStages.map((s) => [`${s.dayNumber}::${s.stageIndexInDay}`, s])
-      );
-      workingNewStages = workingNewStages.map((stage) => {
-        const existingStage = existingStageByDayIndex.get(
-          `${stage.dayNumber}::${stage.stageIndexInDay}`
-        );
-        const dayUnchanged =
-          existingStage &&
-          areItemIdSetsEqual(
-            existingDayItemIds.get(stage.dayNumber) ?? new Set(),
-            newDayItemIds.get(stage.dayNumber) ?? new Set()
-          );
-        if (!existingStage || !dayUnchanged) {
-          return stage;
+      const existingStageByItemSetKey = new Map();
+      for (const existingStage of existingStages) {
+        if (!existingStagesByDay.has(existingStage.dayNumber)) {
+          existingStagesByDay.set(existingStage.dayNumber, []);
         }
-        return {
-          ...stage,
-          isUnlocked: existingStage.isUnlocked,
-          isFlashcardCompleted: existingStage.isFlashcardCompleted,
-          isFirstQuizPassed: existingStage.isFirstQuizPassed,
-          isCleared: existingStage.isCleared,
-          bestFirstRate: existingStage.bestFirstRate,
-          bestCumulativeRate: existingStage.bestCumulativeRate,
-          stars: existingStage.stars,
-          hasPreservedState: true,
-        };
-      });
+        existingStagesByDay.get(existingStage.dayNumber).push(existingStage);
+        const setKey = buildStageItemSetKey(
+          existingStage.dayNumber,
+          existingStage.itemIds
+        );
+        if (!existingStageByItemSetKey.has(setKey)) {
+          existingStageByItemSetKey.set(setKey, existingStage);
+        }
+      }
+
+      /** @type {Map<number, import("../models/types.js").StageRecord[]>} */
+      const newStagesByDay = new Map();
+      for (const newStage of workingNewStages) {
+        if (!newStagesByDay.has(newStage.dayNumber)) {
+          newStagesByDay.set(newStage.dayNumber, []);
+        }
+        newStagesByDay.get(newStage.dayNumber).push(newStage);
+      }
+
+      /** @type {Array<Record<string, unknown>>} */
+      const resolvedImportedStages = [];
+      for (const dayNumber of mergeInfo.importedDays) {
+        const existingDayIds = existingDayItemIds.get(dayNumber);
+        const newDayIds = newDayItemIds.get(dayNumber) ?? new Set();
+        const existingDayStages = existingStagesByDay.get(dayNumber) ?? [];
+        const dayUnchanged =
+          Boolean(existingDayIds) &&
+          areItemIdSetsEqual(existingDayIds, newDayIds);
+
+        if (
+          dayUnchanged &&
+          preserveUnchangedDayStages &&
+          existingDayStages.length > 0
+        ) {
+          for (const existingStage of existingDayStages) {
+            resolvedImportedStages.push({
+              ...existingStage,
+              itemIds: [...existingStage.itemIds],
+              isImportedNew: false,
+              hasPreservedState: true,
+            });
+          }
+          continue;
+        }
+
+        const candidateStages = newStagesByDay.get(dayNumber) ?? [];
+        for (const stage of candidateStages) {
+          const matchedExisting = existingStageByItemSetKey.get(
+            buildStageItemSetKey(stage.dayNumber, stage.itemIds)
+          );
+          if (!matchedExisting) {
+            resolvedImportedStages.push({
+              ...stage,
+              isUnlocked: false,
+              isFlashcardCompleted: false,
+              isFirstQuizPassed: false,
+              isCleared: false,
+              bestFirstRate: 0,
+              bestCumulativeRate: 0,
+              stars: 0,
+              isImportedNew: true,
+              hasPreservedState: false,
+            });
+          } else {
+            resolvedImportedStages.push({
+              ...stage,
+              isUnlocked: matchedExisting.isUnlocked,
+              isFlashcardCompleted: matchedExisting.isFlashcardCompleted,
+              isFirstQuizPassed: matchedExisting.isFirstQuizPassed,
+              isCleared: matchedExisting.isCleared,
+              bestFirstRate: matchedExisting.bestFirstRate,
+              bestCumulativeRate: matchedExisting.bestCumulativeRate,
+              stars: matchedExisting.stars,
+              isImportedNew: true,
+              hasPreservedState: true,
+            });
+          }
+        }
+      }
 
       const keptStages = existingStages
         .filter((stage) => !importedDays.has(stage.dayNumber))
         .map((stage) => ({ ...stage, isImportedNew: false }));
 
       finalItems = [...keptItems, ...reusedItems];
-      combinedStages = [
-        ...keptStages,
-        ...workingNewStages.map((stage) => ({
-          ...stage,
-          isImportedNew: true,
-        })),
-      ];
+      combinedStages = [...keptStages, ...resolvedImportedStages];
     } else {
       combinedStages = workingNewStages.map((stage) => ({
         ...stage,
@@ -939,9 +1074,38 @@ export class VocaRepository {
     const validatedItems = parsed.vocabularyItems.map((raw) =>
       createVocabularyItem(raw)
     );
+    /** @type {Set<string>} */
+    const vocabIdSet = new Set();
+    for (const item of validatedItems) {
+      if (vocabIdSet.has(item.id)) {
+        throw new RangeError(
+          `백업 데이터에 중복된 단어 ID(${item.id})가 있습니다.`
+        );
+      }
+      vocabIdSet.add(item.id);
+    }
+
     const validatedStages = parsed.stages.map((raw) =>
       validateStageRecord(raw)
     );
+    /** @type {Set<number>} */
+    const seenStageNumbers = new Set();
+    for (const stage of validatedStages) {
+      if (seenStageNumbers.has(stage.stageNumber)) {
+        throw new RangeError(
+          `백업 데이터에 중복된 stageNumber(${stage.stageNumber})가 있습니다.`
+        );
+      }
+      seenStageNumbers.add(stage.stageNumber);
+      for (const itemId of stage.itemIds) {
+        if (!vocabIdSet.has(itemId)) {
+          throw new RangeError(
+            `Stage ${stage.stageNumber}이(가) 존재하지 않는 단어 ID(${itemId})를 참조합니다.`
+          );
+        }
+      }
+    }
+
     const validatedProgress = parsed.wordProgress.map((raw) =>
       validateWordProgress(raw)
     );

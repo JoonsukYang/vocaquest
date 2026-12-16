@@ -560,6 +560,95 @@ export function registerUiFlowTests(runner) {
     }
   });
 
+  runner.test("quizView: 완료 저장 실패 시 재시도 버튼 노출 및 재시도 성공 복구", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const item = createVocabularyItem({
+        dayNumber: 1,
+        itemType: "word",
+        english: "brave",
+        korean: "용감한",
+      });
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: [item.id],
+        isUnlocked: true,
+      });
+      const questions = [
+        {
+          itemId: item.id,
+          direction: "ko_to_en",
+          promptKorean: item.korean,
+          expectedEnglish: item.english,
+          itemType: item.itemType,
+          phonetic: "",
+          exampleEn: "",
+          isCumulative: false,
+        },
+      ];
+
+      let attempts = 0;
+      cleanup = renderQuizView(
+        host,
+        {
+          stage,
+          mode: "first",
+          questions,
+          progressMap: new Map(),
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+        },
+        {
+          onQuizFinished: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              throw new Error("일시적 트랜잭션 실패");
+            }
+            return {
+              accuracyPercent: 100,
+              passed: true,
+              needsCumulativeQuiz: false,
+              shouldUnlockNextStage: true,
+              updatedStage: { ...stage, isCleared: true, stars: 3 },
+            };
+          },
+          onRetryQuiz: () => {},
+          onStartCumulativeQuiz: () => {},
+          onGoNextStage: () => {},
+          onOpenFlashcard: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      host.querySelector("#quiz-answer-input").value = "brave";
+      host.querySelector("#quiz-submit-btn").click();
+      host.querySelector("#quiz-next-btn").click();
+      await flushAsync();
+
+      const retryBtn = host.querySelector("#quiz-save-retry-btn");
+      assertTrue(retryBtn !== null, "저장 실패 시 재시도 버튼이 표시되어야 함");
+      assertTrue(
+        host.querySelector("#quiz-save-error-banner").textContent.includes("일시적 트랜잭션 실패")
+      );
+
+      retryBtn.click();
+      await flushAsync();
+      assertEqual(attempts, 2);
+      assertTrue(
+        host.querySelector("#result-next-stage-btn") !== null,
+        "재시도 성공 후 결과 화면이 렌더링되어야 함"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
   if (typeof fetch === "function" && typeof indexedDB !== "undefined") {
     runner.test("E2E 통합 흐름: 샘플 CSV → Stage1 클리어 → Stage2 해금 & 양방향 누적 퀴즈까지 연결", async () => {
       await deleteIndexedDb(UI_TEST_DB);

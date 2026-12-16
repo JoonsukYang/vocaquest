@@ -343,6 +343,7 @@ export function renderHiddenMenuView(container, state, handlers) {
     existingDayNumbers = [],
     progressCountByDay = {},
     totalProgressCount,
+    totalItemCount,
   } = state;
   /** @type {Set<number>} */
   const existingDayNumberSet = new Set(
@@ -359,6 +360,10 @@ export function renderHiddenMenuView(container, state, handlers) {
         (sum, count) => sum + (Number(count) || 0),
         0
       );
+  const currentItemTotal = Number.isInteger(totalItemCount)
+    ? totalItemCount
+    : stages.reduce((sum, s) => sum + (s.itemIds?.length ?? 0), 0);
+  const currentStageTotal = stages.length;
   let isMounted = true;
 
   container.innerHTML = "";
@@ -748,6 +753,7 @@ export function renderHiddenMenuView(container, state, handlers) {
   csvReportBox.hidden = true;
 
   const csvConfirmSlot = document.createElement("div");
+  csvConfirmSlot.id = "hidden-csv-confirm-slot";
   csvConfirmSlot.hidden = true;
 
   csvFileInput.addEventListener("change", async () => {
@@ -813,16 +819,28 @@ export function renderHiddenMenuView(container, state, handlers) {
         }
       };
 
-      // 이미 등록된 Day를 다시 가져오면 파일에 없는 단어의 진도가 삭제될 수 있어 먼저 확인합니다.
+      // 전체 교체는 기존 데이터를 모두 삭제하므로 실행 전 공통 확인창으로 건수를 미리 확인합니다.
       const importedDays = Array.from(
         new Set(report.items.map((item) => item.dayNumber))
       ).sort((a, b) => a - b);
-      const overlapDays =
-        mode === "merge_by_day"
-          ? importedDays.filter((dayNumber) =>
-              existingDayNumberSet.has(dayNumber)
-            )
-          : [];
+      if (mode === "replace_all") {
+        const importedDaysText = importedDays.map((d) => `Day #${d}`).join(", ");
+        showPreviewConfirm(csvConfirmSlot, {
+          promptText:
+            "전체 교체를 실행하면 기존 단어·스테이지·학습 진도가 모두 삭제됩니다. 계속할까요?",
+          previewLines: [
+            `현재 데이터 (삭제 예정): 단어 ${currentItemTotal}개 · 스테이지 ${currentStageTotal}개 · 진도 ${currentProgressTotal}건`,
+            `새로 가져올 데이터 (${importedDaysText}): 단어 ${report.items.length}개 · 스테이지 ${report.stages.length}개`,
+          ],
+          onConfirm: doImport,
+        });
+        return;
+      }
+
+      // 이미 등록된 Day를 다시 가져오면 파일에 없는 단어의 진도가 삭제될 수 있어 먼저 확인합니다.
+      const overlapDays = importedDays.filter((dayNumber) =>
+        existingDayNumberSet.has(dayNumber)
+      );
       if (overlapDays.length === 0) {
         await doImport();
       } else {
@@ -830,13 +848,14 @@ export function renderHiddenMenuView(container, state, handlers) {
           (sum, dayNumber) => sum + (Number(progressByDay[dayNumber]) || 0),
           0
         );
-        showInlineConfirm(
-          csvConfirmSlot,
-          `Day #${overlapDays.join(", #")}은(는) 이미 등록돼 있습니다. 다시 가져오면 동일한 단어의 진도 ${overlapProgress}건은 유지되지만, 파일에 없는 단어의 진도는 삭제되고 스테이지 구성이 바뀐 Day는 클리어 상태가 초기화될 수 있습니다. 계속할까요?`,
-          async () => {
-            await doImport();
-          }
-        );
+        showPreviewConfirm(csvConfirmSlot, {
+          promptText: `Day #${overlapDays.join(", #")}은(는) 이미 등록돼 있습니다. 다시 가져오면 동일한 단어의 진도 ${overlapProgress}건은 유지되지만, 파일에 없는 단어의 진도는 삭제되고 스테이지 구성이 바뀐 Day는 클리어 상태가 초기화될 수 있습니다. 계속할까요?`,
+          previewLines: [
+            `현재 데이터: 단어 ${currentItemTotal}개 · 스테이지 ${currentStageTotal}개 · 진도 ${currentProgressTotal}건`,
+            `가져올 파일: 단어 ${report.items.length}개 · 스테이지 ${report.stages.length}개`,
+          ],
+          onConfirm: doImport,
+        });
       }
     } catch (error) {
       console.error("[CSV Import UI Error]", error);
@@ -950,6 +969,7 @@ export function renderHiddenMenuView(container, state, handlers) {
   backupRow.className = "quiz-button-row";
 
   const restoreConfirmSlot = document.createElement("div");
+  restoreConfirmSlot.id = "hidden-restore-confirm-slot";
   restoreConfirmSlot.hidden = true;
 
   const exportBtn = document.createElement("button");
@@ -1044,24 +1064,40 @@ export function renderHiddenMenuView(container, state, handlers) {
         }
       };
 
-      // 진도가 0건인 백업을 복원하면 현재 진도가 모두 삭제되므로 먼저 확인합니다.
-      /** @type {number | null} */
-      let backupProgressCount = null;
+      // 복원 전 공통 확인창에서 현재 건수와 백업 파일 건수를 미리 보여줍니다.
+      /** @type {Record<string, unknown> | null} */
+      let parsedBackup = null;
       try {
-        const parsedBackup = JSON.parse(jsonText);
-        if (Array.isArray(parsedBackup.wordProgress)) {
-          backupProgressCount = parsedBackup.wordProgress.length;
+        const candidate = JSON.parse(jsonText);
+        if (candidate && typeof candidate === "object") {
+          parsedBackup = candidate;
         }
       } catch {
         // 파싱 오류는 기존 복원 경로에서 검증 메시지로 처리합니다.
       }
 
-      if (backupProgressCount === 0 && currentProgressTotal > 0) {
-        showInlineConfirm(
-          restoreConfirmSlot,
-          `백업 파일의 진도가 0건입니다. 복원하면 현재 진도 ${currentProgressTotal}건이 모두 삭제됩니다. 계속할까요?`,
-          doRestore
-        );
+      if (
+        parsedBackup &&
+        Array.isArray(parsedBackup.vocabularyItems) &&
+        Array.isArray(parsedBackup.stages) &&
+        Array.isArray(parsedBackup.wordProgress)
+      ) {
+        const backupItemCount = parsedBackup.vocabularyItems.length;
+        const backupStageCount = parsedBackup.stages.length;
+        const backupProgressCount = parsedBackup.wordProgress.length;
+        const promptText =
+          backupProgressCount === 0 && currentProgressTotal > 0
+            ? `백업 파일의 진도가 0건입니다. 복원하면 현재 진도 ${currentProgressTotal}건이 모두 삭제됩니다. 계속할까요?`
+            : "JSON 백업으로 복원하면 현재 데이터가 교체됩니다. 건수를 확인한 뒤 계속할까요?";
+
+        showPreviewConfirm(restoreConfirmSlot, {
+          promptText,
+          previewLines: [
+            `현재 데이터 (교체 예정): 단어 ${currentItemTotal}개 · 스테이지 ${currentStageTotal}개 · 진도 ${currentProgressTotal}건`,
+            `백업 파일 데이터: 단어 ${backupItemCount}개 · 스테이지 ${backupStageCount}개 · 진도 ${backupProgressCount}건`,
+          ],
+          onConfirm: doRestore,
+        });
       } else {
         await doRestore();
       }
@@ -1321,6 +1357,19 @@ function setStatusBox(element, type, message, details = []) {
  * @returns {void}
  */
 function showInlineConfirm(slot, promptText, onConfirm) {
+  showPreviewConfirm(slot, { promptText, previewLines: [], onConfirm });
+}
+
+/**
+ * 건수 미리보기 목록을 포함한 공통 2단계 확인 박스를 표시합니다.
+ * @param {HTMLElement} slot - 확인 UI를 표시할 요소
+ * @param {Object} options - 확인 UI 옵션
+ * @param {string} options.promptText - 확인 안내 문구
+ * @param {string[]} [options.previewLines] - 건수 미리보기 줄 목록
+ * @param {() => Promise<void>} options.onConfirm - 확인 클릭 시 실행할 비동기 함수
+ * @returns {void}
+ */
+function showPreviewConfirm(slot, { promptText, previewLines = [], onConfirm }) {
   slot.innerHTML = "";
   slot.className = "inline-confirm-box";
   slot.hidden = false;
@@ -1329,6 +1378,18 @@ function showInlineConfirm(slot, promptText, onConfirm) {
   text.style.fontSize = "13px";
   text.style.fontWeight = "600";
   text.textContent = promptText;
+
+  const elementsToAppend = [text];
+  if (Array.isArray(previewLines) && previewLines.length > 0) {
+    const ul = document.createElement("ul");
+    ul.className = "import-error-list";
+    for (const line of previewLines) {
+      const li = document.createElement("li");
+      li.textContent = line;
+      ul.appendChild(li);
+    }
+    elementsToAppend.push(ul);
+  }
 
   const btnGroup = document.createElement("div");
   btnGroup.className = "quiz-button-row";
@@ -1358,7 +1419,8 @@ function showInlineConfirm(slot, promptText, onConfirm) {
   });
 
   btnGroup.append(yesBtn, cancelBtn);
-  slot.append(text, btnGroup);
+  elementsToAppend.push(btnGroup);
+  slot.append(...elementsToAppend);
 }
 
 

@@ -15,6 +15,7 @@ import {
   normalizeEnglishAnswer,
   normalizeKoreanMeaning,
   pickCumulativeItems,
+  resolveCumulativeAllowedWrongCount,
 } from "../src/core/stageEngine.js";
 import {
   createDefaultSettings,
@@ -365,6 +366,18 @@ export function registerStageEngineTests(runner) {
       evaluateCumulativeQuizOutcome(stage, 89, 100, 100, settings).passed,
       false
     );
+
+    // 실제 출제 문항 수(3문제)가 설정된 허용 오답 수(10문제)보다 적으면 min(10, 3) = 3으로 제한됩니다.
+    assertEqual(resolveCumulativeAllowedWrongCount(settings, 3), 3);
+    assertEqual(resolveCumulativeAllowedWrongCount(settings, 15), 10);
+    const smallPoolOutcome = evaluateCumulativeQuizOutcome(
+      stage,
+      0,
+      3,
+      100,
+      settings
+    );
+    assertEqual(smallPoolOutcome.passed, true);
   });
 
   runner.test("buildTypingHint & buildKoreanTypingHint: 영어 마스킹·한국어 초성 힌트", () => {

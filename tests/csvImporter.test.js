@@ -145,9 +145,38 @@ export function registerCsvImporterTests(runner) {
 
     const { stages, warnings } = splitDaysIntoStages(items);
     assertEqual(stages.length, 2);
-    assertEqual(stages[0].itemIds.length, 10);
-    assertEqual(stages[1].itemIds.length, 5);
+    assertEqual(stages[0].itemIds.length, 8);
+    assertEqual(stages[1].itemIds.length, 7);
     assertEqual(warnings.length, 2);
+  });
+
+  runner.test("splitDaysIntoStages: 21개(7/7/7)·11개(6/5) 균등 분할로 마지막 1개 스테이지 방지", () => {
+    const items21 = Array.from({ length: 21 }, (_, idx) =>
+      createVocabularyItem({
+        dayNumber: 1,
+        itemType: "word",
+        english: `w21_${idx + 1}`,
+        korean: `뜻_${idx + 1}`,
+      })
+    );
+    const res21 = splitDaysIntoStages(items21);
+    assertEqual(res21.stages.length, 3);
+    assertEqual(res21.stages[0].itemIds.length, 7);
+    assertEqual(res21.stages[1].itemIds.length, 7);
+    assertEqual(res21.stages[2].itemIds.length, 7);
+
+    const items11 = Array.from({ length: 11 }, (_, idx) =>
+      createVocabularyItem({
+        dayNumber: 2,
+        itemType: "word",
+        english: `w11_${idx + 1}`,
+        korean: `뜻_${idx + 1}`,
+      })
+    );
+    const res11 = splitDaysIntoStages(items11);
+    assertEqual(res11.stages.length, 2);
+    assertEqual(res11.stages[0].itemIds.length, 6);
+    assertEqual(res11.stages[1].itemIds.length, 5);
   });
 
   runner.test("parseCsvText: 행별 오류(잘못된 day, 잘못된 type, 빈 뜻, 중복) 보고 및 스테이지 미생성", () => {

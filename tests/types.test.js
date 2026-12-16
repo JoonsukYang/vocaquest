@@ -42,6 +42,7 @@ export function registerTypesTests(runner) {
     assertEqual(settings.quizDirection, "mixed");
     assertEqual(settings.hiddenPinHash, null);
     assertEqual(settings.hiddenPinSalt, null);
+    assertEqual(settings.hiddenPinHashVersion, null);
   });
 
   runner.test("createDefaultSettings: overrides 반영 및 유효하지 않은 범위 거부", () => {
@@ -102,6 +103,22 @@ export function registerTypesTests(runner) {
       () => validateAppSettings({ ...base, requireFlashcardBeforeQuiz: "yes" }),
       TypeError
     );
+    assertThrows(
+      () => validateAppSettings({ ...base, hiddenPinHashVersion: "1" }),
+      TypeError
+    );
+    assertThrows(
+      () => validateAppSettings({ ...base, hiddenPinHashVersion: 0 }),
+      RangeError
+    );
+  });
+
+  runner.test("createDefaultSettings: 구 PIN 설정(hiddenPinHashVersion 누락) 자동 변환", () => {
+    const legacyPinSettings = createDefaultSettings({
+      hiddenPinHash: "a".repeat(64),
+      hiddenPinSalt: "0123456789abcdef",
+    });
+    assertEqual(legacyPinSettings.hiddenPinHashVersion, 1);
   });
 
   runner.test("createVocabularyItem: 공백 정리 및 정상 생성", () => {

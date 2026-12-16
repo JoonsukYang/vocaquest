@@ -531,13 +531,16 @@ function extractPrimaryKoreanMeaning(rawKorean) {
  * @returns {number} 허용 오답 수
  */
 export function resolveCumulativeAllowedWrongCount(settings, totalCount) {
+  const hasValidTotal = Number.isInteger(totalCount) && totalCount >= 0;
   if (Number.isInteger(settings.cumulativeAllowedWrongCount)) {
-    return settings.cumulativeAllowedWrongCount;
+    const allowed = Math.max(0, settings.cumulativeAllowedWrongCount);
+    return hasValidTotal ? Math.min(allowed, totalCount) : allowed;
   }
-  return Math.max(
+  const derived = Math.max(
     0,
     Math.round((totalCount * (100 - settings.cumulativeQuizPassPercent)) / 100)
   );
+  return hasValidTotal ? Math.min(derived, totalCount) : derived;
 }
 
 /**

@@ -1,7 +1,9 @@
 
-import { importCsvBytes } from "../core/csvImporter.js";
+import { MAX_CSV_BYTES, importCsvBytes } from "../core/csvImporter.js";
 import {
   changeHiddenPin,
+  getPinLockoutStatus,
+  getPinSecurityWarning,
   isCryptoAvailable,
   isPinConfigured,
   setupHiddenPin,
@@ -9,6 +11,7 @@ import {
 } from "../core/hiddenAuth.js";
 import { resolveCumulativeAllowedWrongCount } from "../core/stageEngine.js";
 import { validateAppSettings } from "../models/types.js";
+import { MAX_BACKUP_JSON_BYTES } from "../storage/db.js";
 
 const CSV_TEMPLATE_TEXT = [
   "day,type,english,korean,phonetic,example_en,example_ko",
@@ -40,8 +43,10 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
     throw new TypeError("modalRoot는 HTMLElement여야 합니다.");
   }
 
-  const configured = isPinConfigured(settings);
+  let currentSettings = { ...settings };
+  const configured = isPinConfigured(currentSettings);
   const cryptoOk = isCryptoAvailable();
+  const securityWarning = getPinSecurityWarning();
   const previouslyFocused =
     document.activeElement instanceof HTMLElement
       ? document.activeElement
@@ -70,7 +75,17 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
   desc.style.color = "var(--text-secondary)";
   desc.textContent = configured
     ? "1차 퀴즈 해금 조건, 통과 기준, CSV 단어장 관리를 위해 암호를 입력해 주세요."
-    : "부모님만 들어올 수 있도록 4~32자 암호를 먼저 등록하세요. 암호는 브라우저에 단방향 해시(SHA-256)로만 저장됩니다.";
+    : "부모님만 들어올 수 있도록 6~32자 암호를 먼저 등록하세요. 암호는 브라우저에 PBKDF2 단방향 해시로만 저장됩니다.";
+
+  const warningBox = document.createElement("div");
+  warningBox.id = "pin-insecure-warning";
+  warningBox.className = "warning-banner";
+  if (securityWarning) {
+    warningBox.textContent = securityWarning;
+    warningBox.hidden = false;
+  } else {
+    warningBox.hidden = true;
+  }
 
   const errorBox = document.createElement("div");
   errorBox.id = "pin-modal-error";
@@ -188,10 +203,10 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
   pinInput.name = "hidden-pin";
   pinInput.placeholder = configured
     ? "등록한 암호 입력"
-    : "새 암호 입력 (4~32자)";
+    : "새 암호 입력 (6~32자)";
   pinInput.setAttribute(
     "aria-label",
-    configured ? "등록한 암호" : "새 암호 (4~32자)"
+    configured ? "등록한 암호" : "새 암호 (6~32자)"
   );
   pinInput.autocomplete = "off";
 
@@ -258,12 +273,23 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
           confirmInput?.focus();
           return;
         }
-        const updatedSettings = await setupHiddenPin(settings, first);
+        const updatedSettings = await setupHiddenPin(currentSettings, first);
+        currentSettings = updatedSettings;
         await handlers.onPinSetup(updatedSettings);
         closeModal(false);
         handlers.onUnlock();
       } else {
-        const verification = await verifyHiddenPin(settings, pinInput.value);
+        const verification = await verifyHiddenPin(
+          currentSettings,
+          pinInput.value
+        );
+        if (verification.updatedSettings) {
+          currentSettings = verification.updatedSettings;
+          const persistFn = handlers.onSettingsUpdate ?? handlers.onPinSetup;
+          if (typeof persistFn === "function") {
+            await persistFn(verification.updatedSettings);
+          }
+        }
         if (!verification.verified) {
           showModalError(verification.reason);
           pinInput.value = "";
@@ -281,7 +307,17 @@ export function openHiddenAuthModal(modalRoot, settings, handlers) {
     }
   });
 
-  dialog.append(title, desc, errorBox, form);
+  if (configured) {
+    const initialLock = getPinLockoutStatus(currentSettings);
+    if (initialLock.locked) {
+      const sec = Math.max(1, Math.ceil(initialLock.remainingMs / 1000));
+      showModalError(
+        `암호 입력 오류 횟수를 초과해 잠겼습니다. ${sec}초 후 다시 시도해 주세요.`
+      );
+    }
+  }
+
+  dialog.append(title, desc, warningBox, errorBox, form);
   if (forgotHint) {
     dialog.appendChild(forgotHint);
   }
@@ -766,6 +802,14 @@ export function renderHiddenMenuView(container, state, handlers) {
     csvReportBox.innerHTML = "";
 
     try {
+      if (file.size > MAX_CSV_BYTES) {
+        setStatusBox(
+          csvReportBox,
+          "error",
+          `CSV 파일 크기(${file.size}바이트)가 허용 상한(${MAX_CSV_BYTES}바이트)을 초과해 적재를 중단했습니다.`
+        );
+        return;
+      }
       const buffer = await file.arrayBuffer();
       const report = importCsvBytes(buffer);
 
@@ -1040,17 +1084,33 @@ export function renderHiddenMenuView(container, state, handlers) {
       return;
     }
     try {
+      if (file.size > MAX_BACKUP_JSON_BYTES) {
+        setStatusBox(
+          dataStatus,
+          "error",
+          `백업 JSON 파일 크기(${file.size}바이트)가 허용 상한(${MAX_BACKUP_JSON_BYTES}바이트)을 초과해 복원을 중단했습니다.`
+        );
+        return;
+      }
       const jsonText = await file.text();
 
       const doRestore = async () => {
         try {
           const summary = await handlers.onRestoreBackup(jsonText);
           if (isMounted) {
-            setStatusBox(
-              dataStatus,
-              "success",
-              `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건)`
-            );
+            if (summary.pinResetRequired) {
+              setStatusBox(
+                dataStatus,
+                "warning",
+                `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건) — 보안상 백업에 암호가 제외되어 있으므로, 아래에서 히든 메뉴 암호를 다시 설정해 주세요.`
+              );
+            } else {
+              setStatusBox(
+                dataStatus,
+                "success",
+                `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건)`
+              );
+            }
           }
         } catch (error) {
           console.error("[Restore Backup Error]", error);
@@ -1117,7 +1177,18 @@ export function renderHiddenMenuView(container, state, handlers) {
 
   backupRow.append(exportBtn, restoreLabel);
 
-  // 암호 변경 폼
+  // 암호 설정/변경 폼 (백업 복원 등으로 PIN 미설정 상태면 등록 모드로 동작)
+  const pinSecurityWarning = getPinSecurityWarning();
+  const pinWarningBanner = document.createElement("div");
+  pinWarningBanner.id = "hidden-insecure-warning";
+  pinWarningBanner.className = "warning-banner";
+  if (pinSecurityWarning) {
+    pinWarningBanner.textContent = pinSecurityWarning;
+    pinWarningBanner.hidden = false;
+  } else {
+    pinWarningBanner.hidden = true;
+  }
+
   const pinChangeForm = document.createElement("form");
   pinChangeForm.id = "hidden-change-pin-form";
   pinChangeForm.className = "hidden-section";
@@ -1127,7 +1198,7 @@ export function renderHiddenMenuView(container, state, handlers) {
   pinGrid.className = "form-grid";
 
   const curPinGroup = createPasswordField("pin-current", "현재 암호");
-  const newPinGroup = createPasswordField("pin-new", "새 암호 (4~32자)");
+  const newPinGroup = createPasswordField("pin-new", "새 암호 (6~32자)");
   const confirmPinGroup = createPasswordField("pin-new-confirm", "새 암호 확인");
 
   pinGrid.append(curPinGroup.group, newPinGroup.group, confirmPinGroup.group);
@@ -1137,7 +1208,15 @@ export function renderHiddenMenuView(container, state, handlers) {
   changePinBtn.id = "hidden-change-pin-btn";
   changePinBtn.className = "btn btn-secondary";
   changePinBtn.style.alignSelf = "flex-start";
-  changePinBtn.textContent = "히든 메뉴 암호 변경";
+
+  function syncPinFormMode() {
+    const hasPin = isPinConfigured(currentSettings);
+    curPinGroup.group.hidden = !hasPin;
+    changePinBtn.textContent = hasPin
+      ? "히든 메뉴 암호 변경"
+      : "히든 메뉴 새 암호 설정";
+  }
+  syncPinFormMode();
 
   pinChangeForm.append(pinGrid, changePinBtn);
 
@@ -1149,18 +1228,28 @@ export function renderHiddenMenuView(container, state, handlers) {
         setStatusBox(dataStatus, "error", "새 암호 확인 값이 일치하지 않습니다.");
         return;
       }
-      const updated = await changeHiddenPin(
-        currentSettings,
-        curPinGroup.input.value,
-        newPinGroup.input.value
-      );
+      const hasPin = isPinConfigured(currentSettings);
+      const updated = hasPin
+        ? await changeHiddenPin(
+            currentSettings,
+            curPinGroup.input.value,
+            newPinGroup.input.value
+          )
+        : await setupHiddenPin(currentSettings, newPinGroup.input.value);
       await handlers.onSaveSettings(updated);
       currentSettings = updated;
+      syncPinFormMode();
       if (isMounted) {
         curPinGroup.input.value = "";
         newPinGroup.input.value = "";
         confirmPinGroup.input.value = "";
-        setStatusBox(dataStatus, "success", "히든 메뉴 암호가 변경되었습니다.");
+        setStatusBox(
+          dataStatus,
+          "success",
+          hasPin
+            ? "히든 메뉴 암호가 변경되었습니다."
+            : "히든 메뉴 암호가 새로 등록되었습니다."
+        );
       }
     } catch (error) {
       console.error("[Change PIN Error]", error);
@@ -1225,6 +1314,7 @@ export function renderHiddenMenuView(container, state, handlers) {
     dataStatus,
     backupRow,
     restoreConfirmSlot,
+    pinWarningBanner,
     pinChangeForm,
     dangerRow,
     confirmSlot

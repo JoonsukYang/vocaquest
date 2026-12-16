@@ -43,6 +43,8 @@ export function registerTypesTests(runner) {
     assertEqual(settings.hiddenPinHash, null);
     assertEqual(settings.hiddenPinSalt, null);
     assertEqual(settings.hiddenPinHashVersion, null);
+    assertEqual(settings.hiddenPinFailedAttempts, 0);
+    assertEqual(settings.hiddenPinLockedUntil, null);
   });
 
   runner.test("createDefaultSettings: overrides 반영 및 유효하지 않은 범위 거부", () => {
@@ -110,6 +112,14 @@ export function registerTypesTests(runner) {
     assertThrows(
       () => validateAppSettings({ ...base, hiddenPinHashVersion: 0 }),
       RangeError
+    );
+    assertThrows(
+      () => validateAppSettings({ ...base, hiddenPinFailedAttempts: -1 }),
+      RangeError
+    );
+    assertThrows(
+      () => validateAppSettings({ ...base, hiddenPinLockedUntil: 12345 }),
+      TypeError
     );
   });
 

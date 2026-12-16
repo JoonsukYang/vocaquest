@@ -2,6 +2,9 @@ import { createStageRecord, createVocabularyItem } from "../models/types.js";
 
 const DEFAULT_STAGE_SIZE = 10;
 const RECOMMENDED_ITEMS_PER_DAY = 30;
+export const MAX_CSV_BYTES = 5 * 1024 * 1024;
+export const MAX_CSV_ROWS = 10000;
+export const MAX_CSV_FIELD_LENGTH = 1000;
 
 /** @type {Record<string, string[]>} */
 const HEADER_ALIASES = {
@@ -49,6 +52,12 @@ export function decodeCsvBytes(input) {
     bytes = new Uint8Array(input);
   } else {
     throw new TypeError("input은 ArrayBuffer 또는 Uint8Array여야 합니다.");
+  }
+
+  if (bytes.byteLength > MAX_CSV_BYTES) {
+    throw new RangeError(
+      `CSV 파일 크기(${bytes.byteLength}바이트)가 허용 상한(${MAX_CSV_BYTES}바이트)을 초과했습니다.`
+    );
   }
 
   let utf8Error = null;
@@ -388,6 +397,20 @@ export function parseCsvText(csvText, options = {}) {
       warnings: [],
     };
   }
+  if (csvText.length > MAX_CSV_BYTES) {
+    return {
+      items: [],
+      stages: [],
+      errors: [
+        {
+          lineNumber: 1,
+          rawLine: "",
+          reason: `CSV 텍스트 길이가 허용 상한(${MAX_CSV_BYTES}자)을 초과해 적재를 중단했습니다.`,
+        },
+      ],
+      warnings: [],
+    };
+  }
 
   let rows;
   try {
@@ -401,6 +424,21 @@ export function parseCsvText(csvText, options = {}) {
           lineNumber: 1,
           rawLine: "",
           reason: syntaxError.message,
+        },
+      ],
+      warnings: [],
+    };
+  }
+
+  if (rows.length > MAX_CSV_ROWS) {
+    return {
+      items: [],
+      stages: [],
+      errors: [
+        {
+          lineNumber: 1,
+          rawLine: "",
+          reason: `CSV 행 수(${rows.length}행)가 허용 상한(${MAX_CSV_ROWS}행)을 초과해 적재를 중단했습니다.`,
         },
       ],
       warnings: [],
@@ -448,6 +486,18 @@ export function parseCsvText(csvText, options = {}) {
 
   for (let i = 1; i < rows.length; i += 1) {
     const row = rows[i];
+    const tooLongField = row.fields.find(
+      (field) => field.trim().length > MAX_CSV_FIELD_LENGTH
+    );
+    if (tooLongField !== undefined) {
+      errors.push({
+        lineNumber: row.lineNumber,
+        rawLine: row.rawLine.slice(0, 120),
+        reason: `필드 길이가 허용 상한(${MAX_CSV_FIELD_LENGTH}자)을 초과했습니다.`,
+      });
+      continue;
+    }
+
     const getField = (key) => {
       const idx = columnMap[key];
       return idx !== undefined && idx < row.fields.length

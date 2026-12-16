@@ -18,8 +18,21 @@ import { assertEqual, assertTrue } from "./assert.js";
  * 비동기 DOM 이벤트 처리를 한 틱 대기합니다.
  * @returns {Promise<void>}
  */
-function flushAsync() {
-  return new Promise((resolve) => setTimeout(resolve, 20));
+function flushAsync(ms = 20) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 조건이 참이 될 때까지 짧게 폴링하며 대기합니다.
+ * @param {() => boolean} predicate - 대기 종료 조건
+ * @param {number} [timeoutMs] - 최대 대기 시간(ms)
+ * @returns {Promise<void>}
+ */
+async function waitUntil(predicate, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) {
+    await flushAsync(10);
+  }
 }
 
 /**
@@ -103,18 +116,18 @@ export function registerHiddenMenuTests(runner) {
           assertEqual(document.activeElement, primaryInput);
         }
 
-        // 1. 최초 등록 시 암호 불일치 차단
-        primaryInput.value = "1357";
-        modalRoot.querySelector("#pin-confirm-input").value = "9999";
+        // 1. 최초 등록 시 암호 불일치 차단 (최소 6자)
+        primaryInput.value = "135790";
+        modalRoot.querySelector("#pin-confirm-input").value = "999999";
         modalRoot.querySelector("#pin-submit-btn").click();
         await flushAsync();
         assertEqual(unlocked, false);
         assertEqual(modalRoot.querySelector("#pin-modal-error").hidden, false);
 
         // 2. 일치하는 암호로 등록 시 unlocked === true
-        modalRoot.querySelector("#pin-confirm-input").value = "1357";
+        modalRoot.querySelector("#pin-confirm-input").value = "135790";
         modalRoot.querySelector("#pin-submit-btn").click();
-        await flushAsync();
+        await waitUntil(() => unlocked === true);
         assertEqual(unlocked, true);
         assertTrue(savedSettings.hiddenPinHash !== null);
 
@@ -122,22 +135,27 @@ export function registerHiddenMenuTests(runner) {
         unlocked = false;
         closeModal = openHiddenAuthModal(modalRoot, savedSettings, {
           onPinSetup: async () => {},
+          onSettingsUpdate: async (updated) => {
+            savedSettings = updated;
+          },
           onUnlock: () => {
             unlocked = true;
           },
           onCancel: () => {},
         });
 
-        modalRoot.querySelector("#pin-primary-input").value = "0000";
+        modalRoot.querySelector("#pin-primary-input").value = "000000";
         modalRoot.querySelector("#pin-submit-btn").click();
-        await flushAsync();
+        await waitUntil(() => savedSettings.hiddenPinFailedAttempts === 1);
         assertEqual(unlocked, false);
         assertEqual(modalRoot.querySelector("#pin-modal-error").hidden, false);
+        assertEqual(savedSettings.hiddenPinFailedAttempts, 1);
 
-        modalRoot.querySelector("#pin-primary-input").value = "1357";
+        modalRoot.querySelector("#pin-primary-input").value = "135790";
         modalRoot.querySelector("#pin-submit-btn").click();
-        await flushAsync();
+        await waitUntil(() => unlocked === true);
         assertEqual(unlocked, true);
+        assertEqual(savedSettings.hiddenPinFailedAttempts, 0);
       } finally {
         closeModal();
         outsideBtn.remove();
@@ -421,7 +439,7 @@ export function registerHiddenMenuTests(runner) {
       let cleanup = () => {};
 
       try {
-        let current = await setupHiddenPin(createDefaultSettings(), "1111");
+        let current = await setupHiddenPin(createDefaultSettings(), "111111");
 
         cleanup = renderHiddenMenuView(
           host,
@@ -449,11 +467,11 @@ export function registerHiddenMenuTests(runner) {
         );
 
         const oldSalt = current.hiddenPinSalt;
-        host.querySelector("#pin-current").value = "1111";
-        host.querySelector("#pin-new").value = "2222";
-        host.querySelector("#pin-new-confirm").value = "2222";
+        host.querySelector("#pin-current").value = "111111";
+        host.querySelector("#pin-new").value = "222222";
+        host.querySelector("#pin-new-confirm").value = "222222";
         host.querySelector("#hidden-change-pin-btn").click();
-        await flushAsync();
+        await waitUntil(() => current.hiddenPinSalt !== oldSalt);
 
         assertTrue(current.hiddenPinSalt !== oldSalt, "새 솔트가 생성되어야 함");
         assertTrue(
@@ -464,9 +482,77 @@ export function registerHiddenMenuTests(runner) {
         host.remove();
       }
     });
+
+    runner.test("hiddenMenuView: 백업 복원 후 PIN 미설정 시 재설정 안내 및 새 암호 등록 동작", async () => {
+      const host = createMountedHost();
+      let cleanup = () => {};
+
+      try {
+        let current = createDefaultSettings();
+        cleanup = renderHiddenMenuView(
+          host,
+          {
+            settings: current,
+            stages: [],
+            speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+          },
+          {
+            onSaveSettings: async (updated) => {
+              current = updated;
+            },
+            onImportCsv: async () => ({ totalItems: 0, totalStages: 0 }),
+            onUnlockStage: async () => {},
+            onExportBackup: async () => "{}",
+            onRestoreBackup: async () => ({
+              itemCount: 2,
+              stageCount: 1,
+              progressCount: 1,
+              pinResetRequired: true,
+            }),
+            onResetSample: async () => {},
+            onClearAll: async () => {},
+            onBackToMap: () => {},
+          }
+        );
+
+        assertEqual(
+          host.querySelector("#pin-current").closest(".field-group").hidden,
+          true,
+          "PIN 미설정 상태에서는 현재 암호 입력이 숨겨져야 함"
+        );
+        host.querySelector("#pin-new").value = "654321";
+        host.querySelector("#pin-new-confirm").value = "654321";
+        host.querySelector("#hidden-change-pin-btn").click();
+        await waitUntil(() => current.hiddenPinHash !== null);
+
+        assertTrue(current.hiddenPinHash !== null);
+        assertTrue(
+          host.querySelector("#hidden-data-status").textContent.includes("등록")
+        );
+      } finally {
+        cleanup();
+        host.remove();
+      }
+    });
   }
 
   if (typeof fetch === "function") {
+    runner.test("index.html: CSP 메타 태그(script-src 'self') 및 외부 themeInit.js 분리 확인", async () => {
+      const htmlRes = await fetch("../index.html");
+      assertTrue(htmlRes.ok, "index.html 응답 확인");
+      const html = await htmlRes.text();
+      assertTrue(
+        html.includes("Content-Security-Policy") &&
+          html.includes("script-src 'self'"),
+        "CSP script-src 'self' 메타 태그 확인"
+      );
+      assertTrue(
+        html.includes('./src/themeInit.js"'),
+        "외부 themeInit.js 스크립트 참조 확인"
+      );
+      const inlineScriptBlocks = html.match(/<script(?![^>]*\bsrc=)[^>]*>/gi);
+      assertEqual(inlineScriptBlocks, null, "인라인 <script> 블록이 없어야 함");
+    });
     runner.test("PWA 정적 자산(manifest.json, SVG/PNG 아이콘, sw.js) 정상 응답 검증", async () => {
       const manifestRes = await fetch("../manifest.json");
       assertTrue(manifestRes.ok, "manifest.json 응답 확인");

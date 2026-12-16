@@ -4,6 +4,9 @@ import {
   createWordProgress,
 } from "../src/models/types.js";
 import {
+  MAX_BACKUP_FIELD_LENGTH,
+  MAX_BACKUP_ITEMS,
+  MAX_BACKUP_JSON_BYTES,
   VocaRepository,
   deleteIndexedDb,
   requestPersistentStorage,
@@ -234,7 +237,12 @@ export function registerDbTests(runner) {
     const day1Report = parseCsvText(buildTestDayCsv(1));
     await repo.importDeck(day1Report.items, day1Report.stages);
     await repo.saveSettings(
-      createDefaultSettings({ firstQuizPassPercent: 75 })
+      createDefaultSettings({
+        firstQuizPassPercent: 75,
+        hiddenPinHash: "c".repeat(64),
+        hiddenPinSalt: "00112233445566778899aabbccddeeff",
+        hiddenPinHashVersion: 2,
+      })
     );
 
     const targetItem = day1Report.items[0];
@@ -249,6 +257,10 @@ export function registerDbTests(runner) {
     ]);
 
     const backupJson = await repo.exportBackupJson();
+    const parsedExport = JSON.parse(backupJson);
+    assertEqual(parsedExport.settings.hiddenPinHash, null, "백업에서 PIN 해시 제외");
+    assertEqual(parsedExport.settings.hiddenPinSalt, null, "백업에서 PIN 솔트 제외");
+    assertEqual(parsedExport.settings.hiddenPinHashVersion, null);
 
     // 전체 초기화 후 빈 상태 확인
     await repo.clearAllData();
@@ -261,6 +273,7 @@ export function registerDbTests(runner) {
     assertEqual(restoreSummary.itemCount, 30);
     assertEqual(restoreSummary.stageCount, 3);
     assertEqual(restoreSummary.progressCount, 1);
+    assertEqual(restoreSummary.pinResetRequired, true);
 
     const restoredItems = await repo.getAllVocabularyItems();
     const restoredProgress = await repo.getWordProgress(targetItem.id);
@@ -552,6 +565,34 @@ export function registerDbTests(runner) {
     const loaded = await repo.getSettings();
     assertEqual(loaded.hiddenPinHashVersion, 1);
     assertEqual(loaded.cumulativeAllowedWrongCount, 3);
+    repo.close();
+  });
+
+  runner.test("IndexedDB: 백업 JSON 크기·건수·필드 길이 상한 초과 시 적재 중단", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    assertTrue(MAX_BACKUP_JSON_BYTES > 0 && MAX_BACKUP_ITEMS > 0);
+
+    const tooLongItem = {
+      id: "w1",
+      dayNumber: 1,
+      itemType: "word",
+      english: "e".repeat(MAX_BACKUP_FIELD_LENGTH + 1),
+      korean: "뜻",
+    };
+    await assertRejects(
+      () =>
+        repo.importBackupJson({
+          version: 1,
+          vocabularyItems: [tooLongItem],
+          stages: [],
+          wordProgress: [],
+        }),
+      RangeError
+    );
+
+    const hugeJsonString = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
+    await assertRejects(() => repo.importBackupJson(hugeJsonString), RangeError);
     repo.close();
   });
 }

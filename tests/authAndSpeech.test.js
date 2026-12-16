@@ -1,9 +1,16 @@
 
 import {
+  MAX_PIN_FAILED_ATTEMPTS,
+  PIN_HASH_VERSION_PBKDF2,
+  PIN_HASH_VERSION_SHA256,
   changeHiddenPin,
+  getPinLockoutStatus,
+  getPinSecurityWarning,
+  hashPinPbkdf2,
   hashPinWithSalt,
   isCryptoAvailable,
   isPinConfigured,
+  isSecurePinContext,
   setupHiddenPin,
   validatePinFormat,
   verifyHiddenPin,
@@ -55,48 +62,55 @@ export function registerAuthAndSpeechTests(runner) {
 
     await assertRejects(() => verifyHiddenPin(defaults, "1234"), Error);
 
-    assertThrows(() => validatePinFormat("123"), RangeError);
-    assertThrows(() => validatePinFormat(" 1234 "), RangeError);
-    assertEqual(validatePinFormat("2580"), "2580");
+    assertThrows(() => validatePinFormat("12345"), RangeError);
+    assertThrows(() => validatePinFormat(" 123456 "), RangeError);
+    assertEqual(validatePinFormat("258012"), "258012");
   });
 
   if (isCryptoAvailable()) {
-    runner.test("hiddenAuth: 최초 PIN 등록 → 오입력 거부 → 정상 PIN 통과 → 암호 변경", async () => {
+    runner.test("hiddenAuth: 최초 PIN 등록(PBKDF2 v2) → 오입력 거부 → 정상 PIN 통과 → 암호 변경", async () => {
       const defaults = createDefaultSettings();
-      const configured = await setupHiddenPin(defaults, "4829");
+      const configured = await setupHiddenPin(defaults, "482910");
 
       assertEqual(isPinConfigured(configured), true);
+      assertEqual(configured.hiddenPinHashVersion, PIN_HASH_VERSION_PBKDF2);
       assertTrue(
-        configured.hiddenPinHash !== "4829",
+        configured.hiddenPinHash !== "482910",
         "원본 PIN이 평문으로 저장되면 안 됨"
       );
       assertTrue(
         configured.hiddenPinHash.length === 64,
-        "SHA-256 64자 hex 해시 길이 확인"
+        "PBKDF2-SHA256 64자 hex 해시 길이 확인"
       );
 
-      await assertRejects(() => setupHiddenPin(configured, "9999"), Error);
+      await assertRejects(() => setupHiddenPin(configured, "999999"), Error);
 
-      const wrongRes = await verifyHiddenPin(configured, "0000");
+      const wrongRes = await verifyHiddenPin(configured, "000000");
       assertEqual(wrongRes.verified, false);
       assertTrue(wrongRes.reason.length > 0);
+      assertEqual(wrongRes.updatedSettings.hiddenPinFailedAttempts, 1);
 
       const emptyRes = await verifyHiddenPin(configured, "");
       assertEqual(emptyRes.verified, false);
 
-      const okRes = await verifyHiddenPin(configured, "4829");
+      const okRes = await verifyHiddenPin(
+        wrongRes.updatedSettings,
+        "482910"
+      );
       assertEqual(okRes.verified, true);
       assertEqual(okRes.reason, "");
+      assertEqual(okRes.updatedSettings.hiddenPinFailedAttempts, 0);
 
       await assertRejects(
-        () => changeHiddenPin(configured, "0000", "7777"),
+        () => changeHiddenPin(configured, "000000", "777711"),
         Error
       );
 
-      const changed = await changeHiddenPin(configured, "4829", "7777");
+      const changed = await changeHiddenPin(configured, "482910", "777711");
       assertTrue(changed.hiddenPinSalt !== configured.hiddenPinSalt);
-      assertEqual((await verifyHiddenPin(changed, "4829")).verified, false);
-      assertEqual((await verifyHiddenPin(changed, "7777")).verified, true);
+      assertEqual(changed.hiddenPinHashVersion, PIN_HASH_VERSION_PBKDF2);
+      assertEqual((await verifyHiddenPin(changed, "482910")).verified, false);
+      assertEqual((await verifyHiddenPin(changed, "777711")).verified, true);
     });
 
     if (typeof indexedDB !== "undefined") {
@@ -104,23 +118,45 @@ export function registerAuthAndSpeechTests(runner) {
         await deleteIndexedDb(AUTH_TEST_DB);
         const repo1 = new VocaRepository(AUTH_TEST_DB);
         const initial = await repo1.getSettings();
-        const withPin = await setupHiddenPin(initial, "2026");
+        const withPin = await setupHiddenPin(initial, "202601");
         await repo1.saveSettings(withPin);
         repo1.close();
 
         const repo2 = new VocaRepository(AUTH_TEST_DB);
         const loaded = await repo2.getSettings();
         assertEqual(isPinConfigured(loaded), true);
-        assertEqual((await verifyHiddenPin(loaded, "2026")).verified, true);
-        assertEqual((await verifyHiddenPin(loaded, "1234")).verified, false);
+        assertEqual(loaded.hiddenPinHashVersion, PIN_HASH_VERSION_PBKDF2);
+        assertEqual((await verifyHiddenPin(loaded, "202601")).verified, true);
+        assertEqual((await verifyHiddenPin(loaded, "123456")).verified, false);
         repo2.close();
       });
     }
   }
 
-  runner.test("hiddenAuth (HTTP LAN 폴백): crypto.subtle 없는 비보안 컨텍스트에서도 PIN 등록·검증·변경 동작", async () => {
+  runner.test("hiddenAuth (HTTP LAN 폴백 & PBKDF2 호환): 구 PIN 로그인 자동 재해시, 실패 잠금, 비보안 HTTP 경고", async () => {
     assertEqual(isCryptoAvailable(null), false);
     assertEqual(isCryptoAvailable({}), false);
+
+    // 비보안 HTTP 경고 vs 보안 컨텍스트 확인
+    assertEqual(
+      isSecurePinContext({ protocol: "https:", hostname: "example.com" }, false),
+      true
+    );
+    assertEqual(
+      isSecurePinContext({ protocol: "http:", hostname: "localhost" }, true),
+      true
+    );
+    assertEqual(
+      isSecurePinContext({ protocol: "http:", hostname: "192.168.0.10" }, false),
+      false
+    );
+    assertEqual(
+      getPinSecurityWarning({ protocol: "https:", hostname: "example.com" }, true),
+      ""
+    );
+    assertTrue(
+      getPinSecurityWarning({ protocol: "http:", hostname: "192.168.0.10" }, false).includes("비보안 HTTP")
+    );
 
     // HTTP(LAN IP) 환경 시뮬레이션: getRandomValues만 있고 subtle은 undefined
     const lanHttpCrypto =
@@ -148,71 +184,94 @@ export function registerAuthAndSpeechTests(runner) {
     );
 
     const defaults = createDefaultSettings();
-    const configured = await setupHiddenPin(defaults, "4829", lanHttpCrypto);
+    const configured = await setupHiddenPin(defaults, "482910", lanHttpCrypto);
     assertEqual(isPinConfigured(configured), true);
-    assertEqual(configured.hiddenPinHashVersion, 1);
+    assertEqual(configured.hiddenPinHashVersion, PIN_HASH_VERSION_PBKDF2);
     assertEqual(configured.hiddenPinHash.length, 64);
 
-    // 구 설정(hiddenPinHashVersion 필드 없음)도 v1 SHA-256으로 검증 가능해야 함
-    const legacySettings = { ...configured };
-    delete legacySettings.hiddenPinHashVersion;
-    assertEqual(
-      (await verifyHiddenPin(legacySettings, "4829", lanHttpCrypto)).verified,
-      true
-    );
+    // 구 v1 SHA-256(4자 PIN) 로그인 시 검증 통과 + PBKDF2(v2) 자동 재해시 확인
+    const legacySalt = "0123456789abcdef0123456789abcdef";
+    const legacyHash = await hashPinWithSalt("4829", legacySalt, lanHttpCrypto);
+    const legacySettings = createDefaultSettings({
+      hiddenPinSalt: legacySalt,
+      hiddenPinHash: legacyHash,
+    });
+    assertEqual(legacySettings.hiddenPinHashVersion, PIN_HASH_VERSION_SHA256);
 
-    assertEqual(
-      (await verifyHiddenPin(configured, "0000", lanHttpCrypto)).verified,
-      false
-    );
-    assertEqual(
-      (await verifyHiddenPin(configured, "4829", lanHttpCrypto)).verified,
-      true
-    );
-
-    const changed = await changeHiddenPin(
-      configured,
+    const legacyVerify = await verifyHiddenPin(
+      legacySettings,
       "4829",
-      "한글PIN99!",
       lanHttpCrypto
     );
+    assertEqual(legacyVerify.verified, true);
+    assertEqual(legacyVerify.rehashed, true);
     assertEqual(
-      (await verifyHiddenPin(changed, "4829", lanHttpCrypto)).verified,
-      false
+      legacyVerify.updatedSettings.hiddenPinHashVersion,
+      PIN_HASH_VERSION_PBKDF2
     );
     assertEqual(
-      (await verifyHiddenPin(changed, "한글PIN99!", lanHttpCrypto)).verified,
+      (await verifyHiddenPin(legacyVerify.updatedSettings, "4829", lanHttpCrypto)).verified,
       true
     );
 
-    // Web Crypto(subtle)가 있는 환경이라면 폴백 해시와 100% 호환되는지 교차 검증
-    if (globalThis.crypto?.subtle?.digest) {
+    // 실패 횟수 누적 및 잠금 테스트 (5회 실패 시 잠금, 만료 후 해제)
+    let state = configured;
+    const t0 = 1_700_000_000_000;
+    for (let attempt = 1; attempt <= MAX_PIN_FAILED_ATTEMPTS; attempt += 1) {
+      const failRes = await verifyHiddenPin(state, "000000", lanHttpCrypto, {
+        nowMs: t0,
+      });
+      assertEqual(failRes.verified, false);
+      state = failRes.updatedSettings;
+      if (attempt < MAX_PIN_FAILED_ATTEMPTS) {
+        assertEqual(failRes.locked, false);
+      } else {
+        assertEqual(failRes.locked, true);
+      }
+    }
+    assertEqual(getPinLockoutStatus(state, t0 + 1000).locked, true);
+    const blockedRes = await verifyHiddenPin(state, "482910", lanHttpCrypto, {
+      nowMs: t0 + 1000,
+    });
+    assertEqual(blockedRes.verified, false, "잠금 중에는 정입력도 거부되어야 함");
+    assertEqual(blockedRes.locked, true);
+
+    const unlockedAfterWait = await verifyHiddenPin(
+      state,
+      "482910",
+      lanHttpCrypto,
+      { nowMs: t0 + 120_000 }
+    );
+    assertEqual(unlockedAfterWait.verified, true);
+    assertEqual(unlockedAfterWait.updatedSettings.hiddenPinFailedAttempts, 0);
+    assertEqual(unlockedAfterWait.updatedSettings.hiddenPinLockedUntil, null);
+
+    // Web Crypto PBKDF2와 순수 JS PBKDF2 교차 검증
+    if (globalThis.crypto?.subtle?.deriveBits) {
       const fixedSalt = "0123456789abcdef0123456789abcdef";
-      const samplePins = [
-        "1234",
-        "한글암호🔐",
-        "1234567890123456789012", // salt(32) + ':' + pin(22) = 55바이트 경계
-        "12345678901234567890123", // 56바이트 경계
-        "1234567890123456789012345678901", // 64바이트 경계
-      ];
-      for (const pin of samplePins) {
-        const subtleHash = await hashPinWithSalt(pin, fixedSalt, globalThis.crypto);
-        const fallbackHash = await hashPinWithSalt(pin, fixedSalt, lanHttpCrypto);
+      for (const pin of ["123456", "한글암호🔐!"]) {
+        const subtlePbkdf2 = await hashPinPbkdf2(
+          pin,
+          fixedSalt,
+          globalThis.crypto,
+          1000
+        );
+        const fallbackPbkdf2 = await hashPinPbkdf2(
+          pin,
+          fixedSalt,
+          lanHttpCrypto,
+          1000
+        );
         assertEqual(
-          fallbackHash,
-          subtleHash,
-          `폴백 SHA-256과 Web Crypto SHA-256 일치 확인 (${pin})`
+          fallbackPbkdf2,
+          subtlePbkdf2,
+          `폴백 PBKDF2와 Web Crypto PBKDF2 일치 확인 (${pin})`
         );
       }
 
-      // subtle 환경에서 등록한 PIN을 LAN HTTP 환경에서 검증 가능해야 함
-      const subtleConfigured = await setupHiddenPin(defaults, "2580");
+      const subtleConfigured = await setupHiddenPin(defaults, "258012");
       assertEqual(
-        (await verifyHiddenPin(subtleConfigured, "2580", lanHttpCrypto)).verified,
-        true
-      );
-      assertEqual(
-        (await verifyHiddenPin(changed, "한글PIN99!")).verified,
+        (await verifyHiddenPin(subtleConfigured, "258012", lanHttpCrypto)).verified,
         true
       );
     }

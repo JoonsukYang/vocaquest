@@ -1,4 +1,7 @@
 import {
+  MAX_CSV_BYTES,
+  MAX_CSV_FIELD_LENGTH,
+  MAX_CSV_ROWS,
   decodeCsvBytes,
   importCsvBytes,
   parseCsvText,
@@ -228,6 +231,30 @@ export function registerCsvImporterTests(runner) {
     assertEqual(report.items.length, 1);
     assertEqual(report.items[0].korean, "가나다");
     assertEqual(report.stages.length, 1);
+  });
+
+  runner.test("parseCsvText & decodeCsvBytes: 크기·행 수·필드 길이 상한 초과 시 적재 중단", () => {
+    assertTrue(MAX_CSV_BYTES > 0 && MAX_CSV_ROWS > 0 && MAX_CSV_FIELD_LENGTH > 0);
+
+    const longWord = "a".repeat(MAX_CSV_FIELD_LENGTH + 1);
+    const fieldTooLongReport = parseCsvText(
+      `day,type,english,korean\n1,word,${longWord},사과`
+    );
+    assertEqual(fieldTooLongReport.stages.length, 0);
+    assertEqual(fieldTooLongReport.errors.length, 1);
+    assertTrue(fieldTooLongReport.errors[0].reason.includes("허용 상한"));
+
+    const tooManyRows = ["day,type,english,korean"];
+    for (let i = 1; i <= MAX_CSV_ROWS; i += 1) {
+      tooManyRows.push(`1,word,w_${i},뜻_${i}`);
+    }
+    const rowLimitReport = parseCsvText(tooManyRows.join("\n"));
+    assertEqual(rowLimitReport.stages.length, 0);
+    assertEqual(rowLimitReport.errors.length, 1);
+    assertTrue(rowLimitReport.errors[0].reason.includes("행 수"));
+
+    const oversizedBytes = new Uint8Array(MAX_CSV_BYTES + 1);
+    assertThrows(() => decodeCsvBytes(oversizedBytes), RangeError);
   });
 
   if (typeof window !== "undefined" && typeof fetch === "function") {

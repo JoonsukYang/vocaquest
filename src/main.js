@@ -1,5 +1,6 @@
 
 import { importCsvBytes } from "./core/csvImporter.js";
+import { getPinSecurityWarning } from "./core/hiddenAuth.js";
 import { SpeechService } from "./core/speechService.js";
 import {
   buildQuizQuestions,
@@ -313,8 +314,10 @@ function openHiddenMenu(initialNotice = null) {
         await refreshStateFromDb();
         openHiddenMenu({
           section: "data",
-          type: "success",
-          message: `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건)`,
+          type: summary.pinResetRequired ? "warning" : "success",
+          message: summary.pinResetRequired
+            ? `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건) — 보안상 백업에 암호가 제외되어 있으므로, 아래에서 히든 메뉴 암호를 다시 설정해 주세요.`
+            : `복원 완료! (단어 ${summary.itemCount}개 · 스테이지 ${summary.stageCount}개 · 진도 ${summary.progressCount}건)`,
         });
         return summary;
       },
@@ -351,12 +354,20 @@ function openHiddenMenu(initialNotice = null) {
  * @returns {void}
  */
 function promptHiddenMenuAuth() {
+  const securityWarning = getPinSecurityWarning();
+  if (securityWarning) {
+    showToast(securityWarning);
+  }
   cleanupModal();
   activeModalCleanup = openHiddenAuthModal(modalRootEl, appState.settings, {
     onPinSetup: async (updatedSettings) => {
       await repo.saveSettings(updatedSettings);
       await refreshStateFromDb();
       showToast("히든 메뉴 암호가 등록되었습니다.");
+    },
+    onSettingsUpdate: async (updatedSettings) => {
+      await repo.saveSettings(updatedSettings);
+      await refreshStateFromDb();
     },
     onUnlock: () => {
       activeModalCleanup = () => {};

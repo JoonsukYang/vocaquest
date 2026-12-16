@@ -6,17 +6,12 @@
   <meta name="theme-color" content="#2563eb" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self';"
+  />
   <title>VocaQuest - 스테이지 영단어 게임</title>
-  <script>
-    // 저장된 테마를 CSS 적용 전에 복원해 다크 모드 깜빡임(FOUC)을 방지합니다.
-    try {
-      if (localStorage.getItem("vocaquest-theme") === "dark") {
-        document.documentElement.dataset.theme = "dark";
-      }
-    } catch (error) {
-      /* localStorage 사용 불가 환경에서는 라이트 모드 기본값 유지 */
-    }
-  </script>
+  <script src="./src/themeInit.js"></script>
   <link rel="manifest" href="./manifest.json" />
   <link
     rel="preload"

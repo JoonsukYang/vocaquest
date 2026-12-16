@@ -9,6 +9,7 @@ const CORE_SHELL_ASSETS = [
   "./icons/icon.svg",
   "./data/sample_vocab.csv",
   "./src/main.js",
+  "./src/themeInit.js",
   "./src/models/types.js",
   "./src/core/csvImporter.js",
   "./src/core/stageEngine.js",

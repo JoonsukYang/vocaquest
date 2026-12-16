@@ -1,9 +1,13 @@
 import { validateAppSettings } from "../models/types.js";
 
-const MIN_PIN_LENGTH = 4;
+const MIN_PIN_LENGTH = 6;
 const MAX_PIN_LENGTH = 32;
 const DEFAULT_SALT_BYTES = 16;
 export const PIN_HASH_VERSION_SHA256 = 1;
+export const PIN_HASH_VERSION_PBKDF2 = 2;
+export const PBKDF2_ITERATIONS = 100000;
+export const MAX_PIN_FAILED_ATTEMPTS = 5;
+export const PIN_LOCKOUT_DURATION_MS = 60 * 1000;
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -50,6 +54,65 @@ function hasSubtleDigest(cryptoObj = globalThis.crypto) {
 }
 
 /**
+ * Web Crypto SubtleCrypto PBKDF2를 직접 사용할 수 있는지 확인합니다.
+ * @param {Crypto | null | undefined} [cryptoObj] - Crypto 객체
+ * @returns {boolean} subtle.deriveBits(PBKDF2) 사용 가능 여부
+ */
+function hasSubtlePbkdf2(cryptoObj = globalThis.crypto) {
+  return Boolean(
+    cryptoObj &&
+      cryptoObj.subtle &&
+      typeof cryptoObj.subtle.importKey === "function" &&
+      typeof cryptoObj.subtle.deriveBits === "function"
+  );
+}
+
+/**
+ * 현재 실행 컨텍스트가 PIN 사용에 안전한 보안 컨텍스트(HTTPS/localhost)인지 판정합니다.
+ * @param {Location | { protocol?: string, hostname?: string } | null | undefined} [locationObj] - location 객체
+ * @param {boolean | undefined} [secureContextFlag] - window.isSecureContext 값
+ * @returns {boolean} 보안 컨텍스트 여부
+ */
+export function isSecurePinContext(
+  locationObj = globalThis.location,
+  secureContextFlag = globalThis.isSecureContext
+) {
+  if (locationObj && typeof locationObj === "object") {
+    const protocol = String(locationObj.protocol || "").toLowerCase();
+    const hostname = String(locationObj.hostname || "").toLowerCase();
+    if (
+      protocol === "https:" ||
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]"
+    ) {
+      return true;
+    }
+    if (protocol === "http:") {
+      return false;
+    }
+  }
+  return Boolean(secureContextFlag);
+}
+
+/**
+ * 비보안 HTTP 환경에서 PIN 사용 시 표시할 경고 메시지를 반환합니다.
+ * 보안 컨텍스트이면 빈 문자열을 반환합니다.
+ * @param {Location | { protocol?: string, hostname?: string } | null | undefined} [locationObj] - location 객체
+ * @param {boolean | undefined} [secureContextFlag] - window.isSecureContext 값
+ * @returns {string} 경고 메시지 또는 빈 문자열
+ */
+export function getPinSecurityWarning(
+  locationObj = globalThis.location,
+  secureContextFlag = globalThis.isSecureContext
+) {
+  if (isSecurePinContext(locationObj, secureContextFlag)) {
+    return "";
+  }
+  return "비보안 HTTP 연결입니다. 같은 네트워크에서 암호 입력이 노출될 수 있으므로 가급적 HTTPS 또는 localhost에서 이용해 주세요.";
+}
+
+/**
  * 32비트 정수를 오른쪽으로 비트 순환 회전합니다.
  * @param {number} value - 32비트 정수
  * @param {number} shift - 회전 비트 수
@@ -66,6 +129,15 @@ function rotr(value, shift) {
  * @returns {string} 소문자 64자 16진수 SHA-256 해시
  */
 function sha256Hex(bytes) {
+  return bytesToHex(sha256Bytes(bytes));
+}
+
+/**
+ * 순수 JavaScript SHA-256 해시 바이트 배열(32바이트)을 계산합니다.
+ * @param {Uint8Array} bytes - 입력 바이트 배열
+ * @returns {Uint8Array} 32바이트 SHA-256 다이제스트
+ */
+function sha256Bytes(bytes) {
   const byteLen = bytes.length;
   const blockCount = Math.ceil((byteLen + 9) / 64);
   const padded = new Uint8Array(blockCount * 64);
@@ -78,59 +150,176 @@ function sha256Hex(bytes) {
   view.setUint32(padded.length - 8, highBits, false);
   view.setUint32(padded.length - 4, lowBits, false);
 
-  let [h0, h1, h2, h3, h4, h5, h6, h7] = SHA256_INIT;
+  const state = new Uint32Array(SHA256_INIT);
   const w = new Uint32Array(64);
 
   for (let offset = 0; offset < padded.length; offset += 64) {
     for (let i = 0; i < 16; i += 1) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
-    for (let i = 16; i < 64; i += 1) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
-
-    for (let i = 0; i < 64; i += 1) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
+    sha256Compress(state, w);
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((word) => word.toString(16).padStart(8, "0"))
-    .join("");
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < 8; i += 1) {
+    outView.setUint32(i * 4, state[i], false);
+  }
+  return out;
+}
+
+/**
+ * SHA-256 단일 64바이트 블록 압축 함수입니다.
+ * @param {Uint32Array} state - 8워드 해시 상태 (in-place 갱신)
+ * @param {Uint32Array} w - 64워드 메시지 스케줄 (앞 16워드 입력)
+ * @returns {void}
+ */
+function sha256Compress(state, w) {
+  for (let i = 16; i < 64; i += 1) {
+    const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+    const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+  }
+
+  let a = state[0];
+  let b = state[1];
+  let c = state[2];
+  let d = state[3];
+  let e = state[4];
+  let f = state[5];
+  let g = state[6];
+  let h = state[7];
+
+  for (let i = 0; i < 64; i += 1) {
+    const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    const ch = (e & f) ^ (~e & g);
+    const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+    const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const temp2 = (S0 + maj) >>> 0;
+
+    h = g;
+    g = f;
+    f = e;
+    e = (d + temp1) >>> 0;
+    d = c;
+    c = b;
+    b = a;
+    a = (temp1 + temp2) >>> 0;
+  }
+
+  state[0] = (state[0] + a) >>> 0;
+  state[1] = (state[1] + b) >>> 0;
+  state[2] = (state[2] + c) >>> 0;
+  state[3] = (state[3] + d) >>> 0;
+  state[4] = (state[4] + e) >>> 0;
+  state[5] = (state[5] + f) >>> 0;
+  state[6] = (state[6] + g) >>> 0;
+  state[7] = (state[7] + h) >>> 0;
+}
+
+/**
+ * Web Crypto를 사용할 수 없는 비보안 HTTP 환경을 위한 순수 JS PBKDF2-HMAC-SHA256(32바이트) 구현입니다.
+ * 내부 ipad/opad 초기 상태를 사전 계산해 반복 연산 오버헤드를 최소화합니다.
+ * @param {Uint8Array} passwordBytes - UTF-8 비밀번호 바이트
+ * @param {Uint8Array} saltBytes - UTF-8 솔트 바이트
+ * @param {number} iterations - 반복 횟수
+ * @returns {string} 64자 소문자 hex 파생 키
+ */
+function pbkdf2Sha256HexFallback(passwordBytes, saltBytes, iterations) {
+  const keyBlock = new Uint8Array(64);
+  if (passwordBytes.length > 64) {
+    keyBlock.set(sha256Bytes(passwordBytes));
+  } else {
+    keyBlock.set(passwordBytes);
+  }
+
+  const ipadBlock = new Uint8Array(64);
+  const opadBlock = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    ipadBlock[i] = keyBlock[i] ^ 0x36;
+    opadBlock[i] = keyBlock[i] ^ 0x5c;
+  }
+
+  const w = new Uint32Array(64);
+  const ipadState = new Uint32Array(SHA256_INIT);
+  for (let i = 0; i < 16; i += 1) {
+    w[i] =
+      (ipadBlock[i * 4] << 24) |
+      (ipadBlock[i * 4 + 1] << 16) |
+      (ipadBlock[i * 4 + 2] << 8) |
+      ipadBlock[i * 4 + 3];
+  }
+  sha256Compress(ipadState, w);
+
+  const opadState = new Uint32Array(SHA256_INIT);
+  for (let i = 0; i < 16; i += 1) {
+    w[i] =
+      (opadBlock[i * 4] << 24) |
+      (opadBlock[i * 4 + 1] << 16) |
+      (opadBlock[i * 4 + 2] << 8) |
+      opadBlock[i * 4 + 3];
+  }
+  sha256Compress(opadState, w);
+
+  const innerInput = new Uint8Array(64 + saltBytes.length + 4);
+  innerInput.set(ipadBlock, 0);
+  innerInput.set(saltBytes, 64);
+  innerInput[64 + saltBytes.length + 3] = 1;
+
+  const outerInput = new Uint8Array(64 + 32);
+  outerInput.set(opadBlock, 0);
+
+  let u = sha256Bytes(innerInput);
+  outerInput.set(u, 64);
+  u = sha256Bytes(outerInput);
+
+  const dk = new Uint8Array(32);
+  dk.set(u);
+
+  const innerState = new Uint32Array(8);
+  const outerState = new Uint32Array(8);
+  const uWords = new Uint32Array(8);
+
+  for (let i = 0; i < 8; i += 1) {
+    uWords[i] =
+      ((u[i * 4] << 24) |
+        (u[i * 4 + 1] << 16) |
+        (u[i * 4 + 2] << 8) |
+        u[i * 4 + 3]) >>>
+      0;
+  }
+
+  for (let iter = 2; iter <= iterations; iter += 1) {
+    innerState.set(ipadState);
+    for (let i = 0; i < 8; i += 1) {
+      w[i] = uWords[i];
+    }
+    w[8] = 0x80000000;
+    w.fill(0, 9, 15);
+    w[15] = (64 + 32) * 8;
+    sha256Compress(innerState, w);
+
+    outerState.set(opadState);
+    for (let i = 0; i < 8; i += 1) {
+      w[i] = innerState[i];
+    }
+    w[8] = 0x80000000;
+    w.fill(0, 9, 15);
+    w[15] = (64 + 32) * 8;
+    sha256Compress(outerState, w);
+
+    uWords.set(outerState);
+    for (let i = 0; i < 8; i += 1) {
+      const word = uWords[i];
+      dk[i * 4] ^= (word >>> 24) & 0xff;
+      dk[i * 4 + 1] ^= (word >>> 16) & 0xff;
+      dk[i * 4 + 2] ^= (word >>> 8) & 0xff;
+      dk[i * 4 + 3] ^= word & 0xff;
+    }
+  }
+
+  return bytesToHex(dk);
 }
 
 /**
@@ -237,6 +426,86 @@ export async function hashPinWithSalt(
 }
 
 /**
+ * 솔트와 암호를 결합해 PBKDF2-HMAC-SHA256 해시(64자 hex)를 계산합니다.
+ * @param {string} pin - 평문 암호
+ * @param {string} saltHex - 16진수 솔트 문자열
+ * @param {Crypto | null | undefined} [cryptoObj] - Crypto 객체 (기본값: globalThis.crypto)
+ * @param {number} [iterations] - 반복 횟수 (기본값: 100000)
+ * @returns {Promise<string>} PBKDF2 해시(64자 hex)
+ */
+export async function hashPinPbkdf2(
+  pin,
+  saltHex,
+  cryptoObj = globalThis.crypto,
+  iterations = PBKDF2_ITERATIONS
+) {
+  if (typeof pin !== "string" || pin.length === 0) {
+    throw new TypeError("해시할 암호가 비어 있습니다.");
+  }
+  if (typeof saltHex !== "string" || saltHex.length === 0) {
+    throw new TypeError("saltHex가 비어 있습니다.");
+  }
+  if (typeof TextEncoder !== "function") {
+    throw new Error("TextEncoder를 지원하지 않는 환경입니다.");
+  }
+
+  const encoder = new TextEncoder();
+  const passwordBytes = encoder.encode(pin);
+  const saltBytes = encoder.encode(saltHex);
+
+  if (hasSubtlePbkdf2(cryptoObj)) {
+    const keyMaterial = await cryptoObj.subtle.importKey(
+      "raw",
+      passwordBytes,
+      { name: "PBKDF2" },
+      false,
+      ["deriveBits"]
+    );
+    const derivedBits = await cryptoObj.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        salt: saltBytes,
+        iterations,
+        hash: "SHA-256",
+      },
+      keyMaterial,
+      256
+    );
+    return bytesToHex(new Uint8Array(derivedBits));
+  }
+
+  return pbkdf2Sha256HexFallback(passwordBytes, saltBytes, iterations);
+}
+
+/**
+ * 현재 설정의 PIN 잠금 상태를 조회합니다.
+ * @param {import("../models/types.js").AppSettings} settings - 앱 설정
+ * @param {number} [nowMs] - 기준 시각(ms)
+ * @returns {{ locked: boolean, remainingMs: number, failedAttempts: number }} 잠금 상태
+ */
+export function getPinLockoutStatus(settings, nowMs = Date.now()) {
+  const failedAttempts = Number.isInteger(settings?.hiddenPinFailedAttempts)
+    ? settings.hiddenPinFailedAttempts
+    : 0;
+  const lockedUntilMs =
+    typeof settings?.hiddenPinLockedUntil === "string"
+      ? Date.parse(settings.hiddenPinLockedUntil)
+      : NaN;
+  if (Number.isFinite(lockedUntilMs) && lockedUntilMs > nowMs) {
+    return {
+      locked: true,
+      remainingMs: lockedUntilMs - nowMs,
+      failedAttempts,
+    };
+  }
+  return {
+    locked: false,
+    remainingMs: 0,
+    failedAttempts,
+  };
+}
+
+/**
  * 현재 설정에 히든 메뉴 암호가 이미 등록되어 있는지 확인합니다.
  * @param {import("../models/types.js").AppSettings} settings - 앱 설정 객체
  * @returns {boolean} 암호 등록 여부
@@ -274,64 +543,173 @@ export async function setupHiddenPin(
 
   const validPin = validatePinFormat(newPin);
   const salt = generateSaltHex(DEFAULT_SALT_BYTES, cryptoObj);
-  const hash = await hashPinWithSalt(validPin, salt, cryptoObj);
+  const hash = await hashPinPbkdf2(validPin, salt, cryptoObj);
 
   return validateAppSettings({
     ...settings,
     hiddenPinSalt: salt,
     hiddenPinHash: hash,
-    hiddenPinHashVersion: PIN_HASH_VERSION_SHA256,
+    hiddenPinHashVersion: PIN_HASH_VERSION_PBKDF2,
+    hiddenPinFailedAttempts: 0,
+    hiddenPinLockedUntil: null,
   });
 }
 
 /**
  * 입력된 암호가 저장된 해시와 일치하는지 검증합니다.
+ * 실패 횟수와 잠금 상태를 추적하며, 구 SHA-256(v1) PIN 로그인 성공 시 PBKDF2(v2)로 자동 재해시합니다.
  * @param {import("../models/types.js").AppSettings} settings - 현재 설정
  * @param {string} inputPin - 사용자가 입력한 암호
  * @param {Crypto | null | undefined} [cryptoObj] - Crypto 객체 (기본값: globalThis.crypto)
- * @returns {Promise<{ verified: boolean, reason: string }>} 검증 결과
+ * @param {{ nowMs?: number }} [options] - 검증 옵션
+ * @returns {Promise<{
+ *   verified: boolean,
+ *   reason: string,
+ *   locked: boolean,
+ *   remainingLockMs: number,
+ *   rehashed: boolean,
+ *   updatedSettings: import("../models/types.js").AppSettings | null
+ * }>} 검증 결과
  * @throws {Error} 암호가 아직 설정되지 않았거나 해시 환경 미지원 시 발생
  */
 export async function verifyHiddenPin(
   settings,
   inputPin,
-  cryptoObj = globalThis.crypto
+  cryptoObj = globalThis.crypto,
+  options = {}
 ) {
   if (!isPinConfigured(settings)) {
     throw new Error("히든 메뉴 암호가 아직 설정되지 않았습니다.");
+  }
+
+  const nowMs =
+    options && typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  const lockout = getPinLockoutStatus(settings, nowMs);
+  if (lockout.locked) {
+    const remainingSec = Math.max(1, Math.ceil(lockout.remainingMs / 1000));
+    return {
+      verified: false,
+      reason: `암호 입력 오류 횟수를 초과해 잠겼습니다. ${remainingSec}초 후 다시 시도해 주세요.`,
+      locked: true,
+      remainingLockMs: lockout.remainingMs,
+      rehashed: false,
+      updatedSettings: null,
+    };
   }
 
   if (typeof inputPin !== "string" || inputPin.length === 0) {
     return {
       verified: false,
       reason: "암호를 입력해 주세요.",
+      locked: false,
+      remainingLockMs: 0,
+      rehashed: false,
+      updatedSettings: null,
     };
   }
 
   const hashVersion = settings.hiddenPinHashVersion ?? PIN_HASH_VERSION_SHA256;
-  if (hashVersion !== PIN_HASH_VERSION_SHA256) {
+  let computedHash;
+  if (hashVersion === PIN_HASH_VERSION_SHA256) {
+    computedHash = await hashPinWithSalt(
+      inputPin,
+      settings.hiddenPinSalt,
+      cryptoObj
+    );
+  } else if (hashVersion === PIN_HASH_VERSION_PBKDF2) {
+    computedHash = await hashPinPbkdf2(
+      inputPin,
+      settings.hiddenPinSalt,
+      cryptoObj
+    );
+  } else {
     throw new RangeError(`지원하지 않는 PIN 해시 버전입니다: ${String(hashVersion)}`);
   }
 
-  const computedHash = await hashPinWithSalt(
-    inputPin,
-    settings.hiddenPinSalt,
-    cryptoObj
-  );
   const matched = timingSafeEqual(computedHash, settings.hiddenPinHash);
 
+  if (matched) {
+    const needsRehash = hashVersion === PIN_HASH_VERSION_SHA256;
+    const hadPriorFailures =
+      (settings.hiddenPinFailedAttempts ?? 0) > 0 ||
+      settings.hiddenPinLockedUntil !== null;
+
+    let updatedSettings = null;
+    if (needsRehash) {
+      const newSalt = generateSaltHex(DEFAULT_SALT_BYTES, cryptoObj);
+      const newHash = await hashPinPbkdf2(inputPin, newSalt, cryptoObj);
+      updatedSettings = validateAppSettings({
+        ...settings,
+        hiddenPinSalt: newSalt,
+        hiddenPinHash: newHash,
+        hiddenPinHashVersion: PIN_HASH_VERSION_PBKDF2,
+        hiddenPinFailedAttempts: 0,
+        hiddenPinLockedUntil: null,
+      });
+    } else if (hadPriorFailures) {
+      updatedSettings = validateAppSettings({
+        ...settings,
+        hiddenPinFailedAttempts: 0,
+        hiddenPinLockedUntil: null,
+      });
+    }
+
+    return {
+      verified: true,
+      reason: "",
+      locked: false,
+      remainingLockMs: 0,
+      rehashed: needsRehash,
+      updatedSettings,
+    };
+  }
+
+  // 잠금이 풀린 뒤 첫 실패면 카운터를 1부터 다시 시작합니다.
+  const baseFailures =
+    settings.hiddenPinLockedUntil !== null && !lockout.locked
+      ? 0
+      : lockout.failedAttempts;
+  const nextFailures = baseFailures + 1;
+  const shouldLock = nextFailures >= MAX_PIN_FAILED_ATTEMPTS;
+  const nextLockedUntil = shouldLock
+    ? new Date(nowMs + PIN_LOCKOUT_DURATION_MS).toISOString()
+    : null;
+  const updatedSettings = validateAppSettings({
+    ...settings,
+    hiddenPinFailedAttempts: nextFailures,
+    hiddenPinLockedUntil: nextLockedUntil,
+  });
+
+  if (shouldLock) {
+    const lockSec = Math.ceil(PIN_LOCKOUT_DURATION_MS / 1000);
+    return {
+      verified: false,
+      reason: `암호를 ${MAX_PIN_FAILED_ATTEMPTS}회 연속 잘못 입력해 ${lockSec}초간 잠깁니다.`,
+      locked: true,
+      remainingLockMs: PIN_LOCKOUT_DURATION_MS,
+      rehashed: false,
+      updatedSettings,
+    };
+  }
+
+  const remainingTries = MAX_PIN_FAILED_ATTEMPTS - nextFailures;
   return {
-    verified: matched,
-    reason: matched ? "" : "암호가 일치하지 않습니다.",
+    verified: false,
+    reason: `암호가 일치하지 않습니다. (남은 시도 ${remainingTries}회)`,
+    locked: false,
+    remainingLockMs: 0,
+    rehashed: false,
+    updatedSettings,
   };
 }
 
 /**
- * 기존 암호를 확인한 뒤 새로운 솔트와 해시로 암호를 변경합니다.
+ * 기존 암호를 확인한 뒤 새로운 솔트와 PBKDF2 해시로 암호를 변경합니다.
  * @param {import("../models/types.js").AppSettings} settings - 현재 설정
  * @param {string} currentPin - 기존 암호
- * @param {string} newPin - 새 암호 (4~32자)
+ * @param {string} newPin - 새 암호 (6~32자)
  * @param {Crypto | null | undefined} [cryptoObj] - Crypto 객체 (기본값: globalThis.crypto)
+ * @param {{ nowMs?: number }} [options] - 검증 옵션
  * @returns {Promise<import("../models/types.js").AppSettings>} 새 암호가 반영된 설정
  * @throws {Error} 기존 암호가 틀리거나 새 암호 형식이 잘못되었을 때 발생
  */
@@ -339,22 +717,34 @@ export async function changeHiddenPin(
   settings,
   currentPin,
   newPin,
-  cryptoObj = globalThis.crypto
+  cryptoObj = globalThis.crypto,
+  options = {}
 ) {
-  const verification = await verifyHiddenPin(settings, currentPin, cryptoObj);
+  const verification = await verifyHiddenPin(
+    settings,
+    currentPin,
+    cryptoObj,
+    options
+  );
   if (!verification.verified) {
-    throw new Error("현재 암호가 일치하지 않아 변경할 수 없습니다.");
+    throw new Error(
+      verification.locked
+        ? verification.reason
+        : "현재 암호가 일치하지 않아 변경할 수 없습니다."
+    );
   }
 
   const validNewPin = validatePinFormat(newPin);
   const newSalt = generateSaltHex(DEFAULT_SALT_BYTES, cryptoObj);
-  const newHash = await hashPinWithSalt(validNewPin, newSalt, cryptoObj);
+  const newHash = await hashPinPbkdf2(validNewPin, newSalt, cryptoObj);
 
   return validateAppSettings({
     ...settings,
     hiddenPinSalt: newSalt,
     hiddenPinHash: newHash,
-    hiddenPinHashVersion: PIN_HASH_VERSION_SHA256,
+    hiddenPinHashVersion: PIN_HASH_VERSION_PBKDF2,
+    hiddenPinFailedAttempts: 0,
+    hiddenPinLockedUntil: null,
   });
 }
 

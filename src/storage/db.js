@@ -7,6 +7,11 @@ import {
 const DEFAULT_DB_NAME = "vocaquest_db";
 const DB_VERSION = 1;
 const BACKUP_SCHEMA_VERSION = 1;
+export const MAX_BACKUP_JSON_BYTES = 10 * 1024 * 1024;
+export const MAX_BACKUP_ITEMS = 20000;
+export const MAX_BACKUP_STAGES = 5000;
+export const MAX_BACKUP_PROGRESS = 20000;
+export const MAX_BACKUP_FIELD_LENGTH = 1000;
 
 const STORES = {
   VOCABULARY: "vocabulary_items",
@@ -1018,13 +1023,23 @@ export class VocaRepository {
       this.getSettings(),
     ]);
 
+    // 보안상 PIN 해시·솔트·잠금 상태는 백업 파일에서 제외합니다.
+    const exportSettings = {
+      ...settings,
+      hiddenPinHash: null,
+      hiddenPinSalt: null,
+      hiddenPinHashVersion: null,
+      hiddenPinFailedAttempts: 0,
+      hiddenPinLockedUntil: null,
+    };
+
     const payload = {
       version: BACKUP_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       vocabularyItems,
       stages,
       wordProgress: Array.from(progressMap.values()),
-      settings,
+      settings: exportSettings,
     };
 
     return JSON.stringify(payload, null, 2);
@@ -1040,6 +1055,11 @@ export class VocaRepository {
   async importBackupJson(jsonInput) {
     let parsed;
     if (typeof jsonInput === "string") {
+      if (jsonInput.length > MAX_BACKUP_JSON_BYTES) {
+        throw new RangeError(
+          `백업 JSON 크기가 허용 상한(${MAX_BACKUP_JSON_BYTES}바이트)을 초과했습니다.`
+        );
+      }
       try {
         parsed = JSON.parse(jsonInput);
       } catch (err) {
@@ -1070,10 +1090,38 @@ export class VocaRepository {
     if (!Array.isArray(parsed.wordProgress)) {
       throw new TypeError("백업 데이터에 wordProgress 배열이 없습니다.");
     }
+    if (parsed.vocabularyItems.length > MAX_BACKUP_ITEMS) {
+      throw new RangeError(
+        `백업 단어 수(${parsed.vocabularyItems.length}개)가 허용 상한(${MAX_BACKUP_ITEMS}개)을 초과했습니다.`
+      );
+    }
+    if (parsed.stages.length > MAX_BACKUP_STAGES) {
+      throw new RangeError(
+        `백업 스테이지 수(${parsed.stages.length}개)가 허용 상한(${MAX_BACKUP_STAGES}개)을 초과했습니다.`
+      );
+    }
+    if (parsed.wordProgress.length > MAX_BACKUP_PROGRESS) {
+      throw new RangeError(
+        `백업 진도 건수(${parsed.wordProgress.length}건)가 허용 상한(${MAX_BACKUP_PROGRESS}건)을 초과했습니다.`
+      );
+    }
 
-    const validatedItems = parsed.vocabularyItems.map((raw) =>
-      createVocabularyItem(raw)
-    );
+    const validatedItems = parsed.vocabularyItems.map((raw) => {
+      const item = createVocabularyItem(raw);
+      if (
+        item.id.length > MAX_BACKUP_FIELD_LENGTH ||
+        item.english.length > MAX_BACKUP_FIELD_LENGTH ||
+        item.korean.length > MAX_BACKUP_FIELD_LENGTH ||
+        item.phonetic.length > MAX_BACKUP_FIELD_LENGTH ||
+        item.exampleEn.length > MAX_BACKUP_FIELD_LENGTH ||
+        item.exampleKo.length > MAX_BACKUP_FIELD_LENGTH
+      ) {
+        throw new RangeError(
+          `백업 단어(${item.id})의 필드 길이가 허용 상한(${MAX_BACKUP_FIELD_LENGTH}자)을 초과했습니다.`
+        );
+      }
+      return item;
+    });
     /** @type {Set<string>} */
     const vocabIdSet = new Set();
     for (const item of validatedItems) {
@@ -1145,6 +1193,7 @@ export class VocaRepository {
       itemCount: validatedItems.length,
       stageCount: validatedStages.length,
       progressCount: validatedProgress.length,
+      pinResetRequired: validatedSettings.hiddenPinHash === null,
     };
   }
 

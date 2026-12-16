@@ -71,6 +71,8 @@
  * @property {string | null} hiddenPinHash - 히든 메뉴 PIN 해시 (미설정 시 null)
  * @property {string | null} hiddenPinSalt - 히든 메뉴 PIN 솔트 (미설정 시 null)
  * @property {number | null} hiddenPinHashVersion - PIN 해시 버전 (미설정: null, 구 SHA-256: 1, PBKDF2: 2)
+ * @property {number} hiddenPinFailedAttempts - 연속 PIN 인증 실패 횟수 (0 이상 정수)
+ * @property {string | null} hiddenPinLockedUntil - PIN 잠금 해제 시각 ISO 8601 문자열 (미잠금 시 null)
  */
 
 /**
@@ -411,6 +413,18 @@ export function validateAppSettings(settings) {
       throw new RangeError("hiddenPinHashVersion은 1 이상의 정수 또는 null이어야 합니다.");
     }
   }
+  if (
+    !Number.isInteger(settings.hiddenPinFailedAttempts) ||
+    settings.hiddenPinFailedAttempts < 0
+  ) {
+    throw new RangeError("hiddenPinFailedAttempts는 0 이상의 정수여야 합니다.");
+  }
+  if (
+    settings.hiddenPinLockedUntil !== null &&
+    typeof settings.hiddenPinLockedUntil !== "string"
+  ) {
+    throw new TypeError("hiddenPinLockedUntil은 문자열 또는 null이어야 합니다.");
+  }
 
   return { ...settings };
 }
@@ -447,6 +461,8 @@ export function createDefaultSettings(overrides = {}) {
     hiddenPinHash: null,
     hiddenPinSalt: null,
     hiddenPinHashVersion: null,
+    hiddenPinFailedAttempts: 0,
+    hiddenPinLockedUntil: null,
   };
 
   const mergedSettings = { ...baseSettings, ...overrides };

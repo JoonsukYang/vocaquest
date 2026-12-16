@@ -23,6 +23,7 @@ const HIDDEN_TRIGGER_TAPS = 5;
 const THEME_STORAGE_KEY = "vocaquest-theme";
 const LIGHT_THEME_COLOR = "#2563eb";
 const DARK_THEME_COLOR = "#16181c";
+const SYNC_CHANNEL_NAME = "vocaquest-sync";
 
 const workspaceEl = document.getElementById("main-workspace");
 const modalRootEl = document.getElementById("modal-root");
@@ -38,6 +39,12 @@ const themeColorMetaEl = document.querySelector('meta[name="theme-color"]');
 
 const repo = new VocaRepository();
 const speechService = new SpeechService();
+const syncChannel =
+  typeof BroadcastChannel === "function"
+    ? new BroadcastChannel(SYNC_CHANNEL_NAME)
+    : null;
+let isSyncRefreshing = false;
+let hasPendingSyncRefresh = false;
 
 /** @type {{
  *   stages: import("./models/types.js").StageRecord[],
@@ -114,6 +121,57 @@ function cleanupModal() {
 }
 
 /**
+ * 다른 열린 탭에 DB 변경 사실을 전파합니다.
+ * @param {string} scope - 변경 범위 ("progress" | "stage" | "deck" | "settings" | "clear")
+ * @param {Record<string, unknown>} [detail] - 부가 정보
+ * @returns {void}
+ */
+function broadcastDbChange(scope, detail = {}) {
+  if (!syncChannel) {
+    return;
+  }
+  try {
+    syncChannel.postMessage({
+      type: "db-updated",
+      scope,
+      ...detail,
+      sentAt: Date.now(),
+    });
+  } catch {
+    // 채널 전송 불가 환경에서는 무시
+  }
+}
+
+/**
+ * 다른 탭의 DB 변경 알림 수신 시 appState를 재조회하고 현재 화면을 안전하게 동기화합니다.
+ * @returns {Promise<void>}
+ */
+async function handleRemoteSyncUpdate() {
+  if (isSyncRefreshing) {
+    hasPendingSyncRefresh = true;
+    return;
+  }
+  isSyncRefreshing = true;
+  try {
+    await refreshStateFromDb();
+    if (activeViewName === "map") {
+      showStageMap();
+    } else if (appState.stages.length === 0) {
+      showToast("다른 탭에서 단어장이 변경되어 스테이지 맵으로 이동했습니다.");
+      showStageMap();
+    }
+  } catch (error) {
+    console.warn("[Tab Sync Refresh Warning]", error);
+  } finally {
+    isSyncRefreshing = false;
+    if (hasPendingSyncRefresh) {
+      hasPendingSyncRefresh = false;
+      void handleRemoteSyncUpdate();
+    }
+  }
+}
+
+/**
  * IndexedDB에서 최신 단어, 스테이지, 진도, 설정을 불러와 appState를 갱신합니다.
  * @returns {Promise<void>}
  */
@@ -186,6 +244,7 @@ async function handleLoadSampleCsv() {
       mode: "replace_all",
     });
     await refreshStateFromDb();
+    broadcastDbChange("deck");
     showToast(
       `샘플 단어장을 불러왔습니다! (${result.totalItems}개 단어 · ${result.totalStages}개 스테이지)`
     );
@@ -249,10 +308,12 @@ function openHiddenMenu(initialNotice = null) {
       onSaveSettings: async (newSettings) => {
         await repo.saveSettings(newSettings);
         await refreshStateFromDb();
+        broadcastDbChange("settings");
       },
       onImportCsv: async (items, stages, mode, meta) => {
         const res = await repo.importDeck(items, stages, { mode });
         await refreshStateFromDb();
+        broadcastDbChange("deck");
         const importedDayLabels = Array.from(
           new Set(items.map((item) => item.dayNumber))
         )
@@ -302,6 +363,7 @@ function openHiddenMenu(initialNotice = null) {
           false
         );
         await refreshStateFromDb();
+        broadcastDbChange("stage", { stageNumber });
         openHiddenMenu({
           section: "unlock",
           type: "success",
@@ -312,6 +374,7 @@ function openHiddenMenu(initialNotice = null) {
       onRestoreBackup: async (jsonText) => {
         const summary = await repo.importBackupJson(jsonText);
         await refreshStateFromDb();
+        broadcastDbChange("deck");
         openHiddenMenu({
           section: "data",
           type: summary.pinResetRequired ? "warning" : "success",
@@ -332,6 +395,7 @@ function openHiddenMenu(initialNotice = null) {
           mode: "replace_all",
         });
         await refreshStateFromDb();
+        broadcastDbChange("deck");
         openHiddenMenu({
           section: "data",
           type: "success",
@@ -341,6 +405,7 @@ function openHiddenMenu(initialNotice = null) {
       onClearAll: async () => {
         await repo.clearAllData();
         await refreshStateFromDb();
+        broadcastDbChange("clear");
         showToast("모든 데이터가 초기화되었습니다.");
         showStageMap();
       },
@@ -363,11 +428,13 @@ function promptHiddenMenuAuth() {
     onPinSetup: async (updatedSettings) => {
       await repo.saveSettings(updatedSettings);
       await refreshStateFromDb();
+      broadcastDbChange("settings");
       showToast("히든 메뉴 암호가 등록되었습니다.");
     },
     onSettingsUpdate: async (updatedSettings) => {
       await repo.saveSettings(updatedSettings);
       await refreshStateFromDb();
+      broadcastDbChange("settings");
     },
     onUnlock: () => {
       activeModalCleanup = () => {};
@@ -392,6 +459,13 @@ function openFlashcard(stageNumber) {
       return;
     }
 
+    const baseProgressSnapshot = new Map(
+      Array.from(appState.progressMap.entries(), ([id, prog]) => [
+        id,
+        { ...prog },
+      ])
+    );
+
     cleanupCurrentView();
     activeViewName = "flashcard";
     activeViewCleanup = renderFlashcardView(
@@ -405,8 +479,17 @@ function openFlashcard(stageNumber) {
       },
       {
         onRecordProgress: async (progressList) => {
-          await repo.saveWordProgressBatch(progressList);
-          await refreshStateFromDb();
+          const savedList = await repo.saveWordProgressBatch(progressList, {
+            baseProgressMap: baseProgressSnapshot,
+          });
+          for (const saved of savedList) {
+            appState.progressMap.set(saved.itemId, saved);
+            baseProgressSnapshot.set(saved.itemId, { ...saved });
+          }
+          broadcastDbChange("progress", {
+            itemIds: savedList.map((entry) => entry.itemId),
+          });
+          return savedList;
         },
         onComplete: async () => {
           const updatedStage = {
@@ -416,6 +499,7 @@ function openFlashcard(stageNumber) {
           };
           await repo.saveStageAndUnlockNext(updatedStage, false);
           await refreshStateFromDb();
+          broadcastDbChange("stage", { stageNumber });
         },
         onStartQuizAfterComplete: () => startFirstQuiz(stageNumber),
         onBackToMap: () => showStageMap(),
@@ -433,9 +517,17 @@ function openFlashcard(stageNumber) {
  * @param {import("./models/types.js").WordProgress[]} partialProgressList - 저장할 진도 목록
  * @returns {Promise<void>}
  */
-async function handleQuizExitWithProgress(partialProgressList) {
-  await repo.saveWordProgressBatch(partialProgressList);
+async function handleQuizExitWithProgress(
+  partialProgressList,
+  baseProgressMap = null
+) {
+  const savedList = await repo.saveWordProgressBatch(partialProgressList, {
+    baseProgressMap,
+  });
   await refreshStateFromDb();
+  broadcastDbChange("progress", {
+    itemIds: savedList.map((entry) => entry.itemId),
+  });
   showToast(
     `중단 전까지 푼 ${partialProgressList.length}개 단어의 학습 기록이 저장되었습니다.`
   );
@@ -467,6 +559,13 @@ function startFirstQuiz(stageNumber) {
     );
     const hasPreviousClearedStages = clearedOtherStages.length > 0;
 
+    const baseProgressSnapshot = new Map(
+      Array.from(appState.progressMap.entries(), ([id, prog]) => [
+        id,
+        { ...prog },
+      ])
+    );
+
     cleanupCurrentView();
     activeViewName = "quiz";
     activeViewCleanup = renderQuizView(
@@ -497,12 +596,15 @@ function startFirstQuiz(stageNumber) {
           await repo.saveQuizResult(
             updatedProgressList,
             outcome.updatedStage,
-            outcome.shouldUnlockNextStage
+            outcome.shouldUnlockNextStage,
+            { baseProgressMap: baseProgressSnapshot }
           );
           await refreshStateFromDb();
+          broadcastDbChange("stage", { stageNumber });
           return outcome;
         },
-        onExitWithProgress: handleQuizExitWithProgress,
+        onExitWithProgress: (partialList) =>
+          handleQuizExitWithProgress(partialList, baseProgressSnapshot),
         onRetryQuiz: () => startFirstQuiz(stageNumber),
         onStartCumulativeQuiz: () => startCumulativeQuiz(stageNumber),
         onGoNextStage: (nextStageNumber) => {
@@ -581,6 +683,13 @@ function startCumulativeQuiz(stageNumber) {
       appState.settings.quizDirection
     );
 
+    const baseProgressSnapshot = new Map(
+      Array.from(appState.progressMap.entries(), ([id, prog]) => [
+        id,
+        { ...prog },
+      ])
+    );
+
     cleanupCurrentView();
     activeViewName = "quiz";
     activeViewCleanup = renderQuizView(
@@ -611,15 +720,18 @@ function startCumulativeQuiz(stageNumber) {
           await repo.saveQuizResult(
             updatedProgressList,
             outcome.updatedStage,
-            outcome.shouldUnlockNextStage
+            outcome.shouldUnlockNextStage,
+            { baseProgressMap: baseProgressSnapshot }
           );
           await refreshStateFromDb();
+          broadcastDbChange("stage", { stageNumber });
           return {
             ...outcome,
             needsCumulativeQuiz: false,
           };
         },
-        onExitWithProgress: handleQuizExitWithProgress,
+        onExitWithProgress: (partialList) =>
+          handleQuizExitWithProgress(partialList, baseProgressSnapshot),
         onRetryQuiz: () => startCumulativeQuiz(stageNumber),
         onStartCumulativeQuiz: () => startCumulativeQuiz(stageNumber),
         onGoNextStage: (nextStageNumber) => {
@@ -720,7 +832,10 @@ async function registerServiceWorker() {
   }
 
   try {
-    await navigator.serviceWorker.register("./sw.js");
+    const registration = await navigator.serviceWorker.register("./sw.js", {
+      updateViaCache: "none",
+    });
+    registration.update().catch(() => {});
   } catch (error) {
     console.warn("[ServiceWorker Registration Warning]", error);
     showToast(`오프라인 캐시(Service Worker) 등록에 실패했습니다: ${error.message}`);
@@ -750,7 +865,18 @@ async function bootstrap() {
   });
   window.addEventListener("pagehide", () => {
     speechService.stop();
+    if (syncChannel) {
+      syncChannel.close();
+    }
   });
+
+  if (syncChannel) {
+    syncChannel.addEventListener("message", (event) => {
+      if (event?.data?.type === "db-updated") {
+        void handleRemoteSyncUpdate();
+      }
+    });
+  }
 
   // 브랜드 로고는 오직 5연속 클릭 히든 메뉴 트리거로만 동작 (학습 중 실수 클릭 시 진행 소실 방지)
   hiddenTriggerBtn.addEventListener("click", () => {

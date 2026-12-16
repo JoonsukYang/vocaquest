@@ -9,6 +9,7 @@ import {
   MAX_BACKUP_JSON_BYTES,
   VocaRepository,
   deleteIndexedDb,
+  mergeLatestWordProgress,
   requestPersistentStorage,
 } from "../src/storage/db.js";
 import {
@@ -594,6 +595,71 @@ export function registerDbTests(runner) {
     const hugeJsonString = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
     await assertRejects(() => repo.importBackupJson(hugeJsonString), RangeError);
     repo.close();
+  });
+
+  runner.test("IndexedDB: 다중 탭 동시 저장 시 최신 진도 재조회·병합 및 단건 반환", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repoTabA = new VocaRepository(TEST_DB_NAME);
+    const repoTabB = new VocaRepository(TEST_DB_NAME);
+
+    const report = parseCsvText(buildTestDayCsv(1));
+    await repoTabA.importDeck(report.items, report.stages, {
+      mode: "replace_all",
+    });
+
+    const itemId = report.items[0].id;
+    const base = {
+      ...createWordProgress(itemId),
+      correctCount: 1,
+      wrongCount: 0,
+      streak: 1,
+      repetitions: 1,
+      exposures: 1,
+      lastStudiedAt: "2026-12-10T01:00:00.000Z",
+    };
+    await repoTabA.saveWordProgressBatch([base]);
+
+    const baseMapA = new Map([[itemId, { ...base }]]);
+    const baseMapB = new Map([[itemId, { ...base }]]);
+
+    // Tab B가 먼저 정답 +1 저장
+    const updateB = {
+      ...base,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 2,
+      exposures: 2,
+      lastStudiedAt: "2026-12-10T01:01:00.000Z",
+    };
+    const savedB = await repoTabB.saveWordProgressBatch([updateB], {
+      baseProgressMap: baseMapB,
+    });
+    assertEqual(savedB.length, 1);
+    assertEqual(savedB[0].correctCount, 2);
+
+    // Tab A는 오래된 base를 기준으로 오답 +1 저장 -> DB 최신(Tab B) 재조회 후 병합되어 둘 다 보존됨
+    const updateA = {
+      ...base,
+      wrongCount: 1,
+      streak: 0,
+      repetitions: 2,
+      exposures: 2,
+      lastStudiedAt: "2026-12-10T01:02:00.000Z",
+    };
+    const savedA = await repoTabA.saveWordProgressBatch([updateA], {
+      baseProgressMap: baseMapA,
+    });
+    assertEqual(savedA[0].correctCount, 2, "Tab B의 정답 횟수 보존");
+    assertEqual(savedA[0].wrongCount, 1, "Tab A의 오답 횟수 합산");
+    assertEqual(savedA[0].repetitions, 3);
+    assertEqual(savedA[0].exposures, 3);
+
+    const mergedUnit = mergeLatestWordProgress(updateB, updateA, base);
+    assertEqual(mergedUnit.correctCount, 2);
+    assertEqual(mergedUnit.wrongCount, 1);
+
+    repoTabA.close();
+    repoTabB.close();
   });
 }
 

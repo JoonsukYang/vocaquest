@@ -59,6 +59,7 @@ export function renderFlashcardView(container, params, handlers) {
   const flashcardRecordMode = settings?.flashcardRecordMode ?? "exposure";
 
   let isFlipped = false;
+  let hasCheckedMeaning = false;
   let autoSpeak = true;
   let isCompleted = false;
   let isProcessingDecision = false;
@@ -139,6 +140,8 @@ export function renderFlashcardView(container, params, handlers) {
   knownBtn.id = "fc-known-btn";
   knownBtn.className = "btn btn-success";
   knownBtn.textContent = "외웠어요 →";
+  knownBtn.disabled = true;
+  knownBtn.title = "카드를 뒤집어 뜻을 먼저 확인해 주세요";
 
   controls.append(unknownBtn, flipBtn, knownBtn);
 
@@ -173,6 +176,29 @@ export function renderFlashcardView(container, params, handlers) {
   }
 
   /**
+   * 뜻 확인 여부에 따라 '외웠어요' 버튼 활성화 상태를 동기화합니다.
+   * @returns {void}
+   */
+  function syncKnownAvailability() {
+    knownBtn.disabled = !hasCheckedMeaning;
+    knownBtn.title = hasCheckedMeaning
+      ? "이 단어를 외웠어요"
+      : "카드를 뒤집어 뜻을 먼저 확인해 주세요";
+  }
+
+  /**
+   * 뜻을 확인하지 않고 '외웠어요'를 시도했을 때 안내를 표시합니다.
+   * @returns {void}
+   */
+  function notifyMeaningCheckRequired() {
+    if (typeof handlers.onSpeechWarning === "function") {
+      handlers.onSpeechWarning(
+        "카드를 뒤집어 뜻을 먼저 확인한 뒤 '외웠어요'를 선택해 주세요."
+      );
+    }
+  }
+
+  /**
    * 카드 뒤집기 상태를 전환합니다.
    * @returns {void}
    */
@@ -181,6 +207,10 @@ export function renderFlashcardView(container, params, handlers) {
       return;
     }
     isFlipped = !isFlipped;
+    if (isFlipped) {
+      hasCheckedMeaning = true;
+      syncKnownAvailability();
+    }
     const cardEl = cardHost.querySelector(".flashcard-card");
     if (cardEl) {
       cardEl.classList.toggle("flipped", isFlipped);
@@ -195,6 +225,10 @@ export function renderFlashcardView(container, params, handlers) {
    */
   async function handleCardDecision(known) {
     if (isCompleted || isProcessingDecision || queue.length === 0) {
+      return;
+    }
+    if (known && !hasCheckedMeaning) {
+      notifyMeaningCheckRequired();
       return;
     }
 
@@ -227,7 +261,12 @@ export function renderFlashcardView(container, params, handlers) {
             : applyExposureToProgress(before, current.id);
         workingProgress.set(current.id, updated);
         try {
-          await handlers.onRecordProgress([updated]);
+          const savedList = await handlers.onRecordProgress([updated]);
+          if (Array.isArray(savedList)) {
+            for (const saved of savedList) {
+              workingProgress.set(saved.itemId, saved);
+            }
+          }
         } catch (error) {
           console.error("[Flashcard Progress Save Error]", error);
           handlers.onSpeechWarning(
@@ -243,6 +282,8 @@ export function renderFlashcardView(container, params, handlers) {
       }
 
       isFlipped = false;
+      hasCheckedMeaning = false;
+      syncKnownAvailability();
 
       if (queue.length === 0) {
         isCompleted = true;
@@ -472,7 +513,7 @@ export function renderFlashcardView(container, params, handlers) {
       if (currentDx < -12) {
         leftStamp.style.opacity = String(ratio);
         rightStamp.style.opacity = "0";
-      } else if (currentDx > 12) {
+      } else if (currentDx > 12 && hasCheckedMeaning) {
         rightStamp.style.opacity = String(ratio);
         leftStamp.style.opacity = "0";
       } else {

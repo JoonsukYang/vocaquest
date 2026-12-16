@@ -577,6 +577,18 @@ export function registerHiddenMenuTests(runner) {
       ]) {
         const res = await fetch(path);
         assertTrue(res.ok, `${path} 응답 확인 (HTTP ${res.status})`);
+        if (path === "../sw.js") {
+          const swText = await res.text();
+          assertTrue(
+            swText.includes("staleWhileRevalidateWithCache") &&
+              swText.includes('cache: "no-cache"'),
+            "sw.js 프로덕션 캐시 자동 갱신(SWR + no-cache) 확인"
+          );
+          assertTrue(
+            !swText.includes("vocaquest-shell-v"),
+            "수동 버전 캐시명 의존 제거 확인"
+          );
+        }
       }
     });
   }

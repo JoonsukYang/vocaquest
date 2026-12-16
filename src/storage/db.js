@@ -334,6 +334,79 @@ function buildStageItemSetKey(dayNumber, itemIds) {
 }
 
 /**
+ * 저장 직전 DB에서 조회한 최신 진도와 로컬 변경 진도를 병합합니다.
+ * 다중 탭 동시 학습 시 한 탭의 저장이 다른 탭의 최신 진도를 덮어쓰지 않도록 합니다.
+ * @param {import("../models/types.js").WordProgress | null | undefined} latestDb - DB에 저장된 최신 진도
+ * @param {import("../models/types.js").WordProgress} incoming - 이번에 저장하려는 진도
+ * @param {import("../models/types.js").WordProgress | null} [baseSnapshot] - 로컬 학습 시작 시점 스냅샷
+ * @returns {import("../models/types.js").WordProgress} 병합된 진도
+ */
+export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null) {
+  const incomingValid = validateWordProgress(incoming);
+  if (!latestDb) {
+    return incomingValid;
+  }
+
+  const dbValid = validateWordProgress(latestDb);
+  const dbMs =
+    typeof dbValid.lastStudiedAt === "string"
+      ? Date.parse(dbValid.lastStudiedAt)
+      : NaN;
+  const inMs =
+    typeof incomingValid.lastStudiedAt === "string"
+      ? Date.parse(incomingValid.lastStudiedAt)
+      : NaN;
+  const dbIsNewer =
+    Number.isFinite(dbMs) && (!Number.isFinite(inMs) || dbMs > inMs);
+  const latestSource = dbIsNewer ? dbValid : incomingValid;
+
+  if (baseSnapshot) {
+    const baseValid = validateWordProgress(baseSnapshot);
+    const dWrong = Math.max(0, incomingValid.wrongCount - baseValid.wrongCount);
+    const dCorrect = Math.max(0, incomingValid.correctCount - baseValid.correctCount);
+    const dRep = Math.max(0, incomingValid.repetitions - baseValid.repetitions);
+    const dExp = Math.max(0, incomingValid.exposures - baseValid.exposures);
+
+    const dbChanged =
+      dbIsNewer ||
+      dbValid.wrongCount !== baseValid.wrongCount ||
+      dbValid.correctCount !== baseValid.correctCount ||
+      dbValid.repetitions !== baseValid.repetitions ||
+      dbValid.exposures !== baseValid.exposures;
+
+    if (!dbChanged) {
+      return incomingValid;
+    }
+
+    return {
+      itemId: incomingValid.itemId,
+      wrongCount: dbValid.wrongCount + dWrong,
+      correctCount: dbValid.correctCount + dCorrect,
+      repetitions: dbValid.repetitions + dRep,
+      exposures: dbValid.exposures + dExp,
+      streak: latestSource.streak,
+      lastStudiedAt: latestSource.lastStudiedAt,
+      intervalDays: latestSource.intervalDays,
+      dueAt: latestSource.dueAt,
+      isMastered: latestSource.isMastered,
+    };
+  }
+
+  return {
+    itemId: incomingValid.itemId,
+    wrongCount: Math.max(dbValid.wrongCount, incomingValid.wrongCount),
+    correctCount: Math.max(dbValid.correctCount, incomingValid.correctCount),
+    repetitions: Math.max(dbValid.repetitions, incomingValid.repetitions),
+    exposures: Math.max(dbValid.exposures, incomingValid.exposures),
+    streak: latestSource.streak,
+    lastStudiedAt: latestSource.lastStudiedAt,
+    intervalDays: latestSource.intervalDays,
+    dueAt: latestSource.dueAt,
+    isMastered: latestSource.isMastered,
+  };
+}
+
+/**
  * IndexedDB 기반 영속성 저장소 클래스입니다.
  */
 export class VocaRepository {
@@ -595,17 +668,24 @@ export class VocaRepository {
   }
 
   /**
-   * 퀴즈 완료 시 단어별 진도와 스테이지 상태(및 다음 스테이지 해금)를 단일 트랜잭션으로 저장합니다.
+   * 퀴즈 완료 시 최신 DB 진도·스테이지를 재조회·병합한 뒤 단일 트랜잭션으로 저장합니다.
    * 중간 실패 시 부분 저장 없이 전체가 롤백됩니다.
    * @param {import("../models/types.js").WordProgress[]} progressList - 저장할 진도 배열
    * @param {import("../models/types.js").StageRecord} updatedStage - 갱신할 스테이지
    * @param {boolean} shouldUnlockNext - 다음 스테이지 해금 여부
+   * @param {{ baseProgressMap?: Map<string, import("../models/types.js").WordProgress> }} [options] - 병합 기준 옵션
    * @returns {Promise<{
    *   savedStage: import("../models/types.js").StageRecord,
-   *   unlockedNextStage: import("../models/types.js").StageRecord | null
+   *   unlockedNextStage: import("../models/types.js").StageRecord | null,
+   *   savedProgressList: import("../models/types.js").WordProgress[]
    * }>} 저장 결과
    */
-  async saveQuizResult(progressList, updatedStage, shouldUnlockNext) {
+  async saveQuizResult(
+    progressList,
+    updatedStage,
+    shouldUnlockNext,
+    options = {}
+  ) {
     if (!Array.isArray(progressList)) {
       throw new TypeError("progressList는 배열이어야 합니다.");
     }
@@ -614,6 +694,8 @@ export class VocaRepository {
       validateWordProgress(entry)
     );
     const validatedStage = validateStageRecord(updatedStage);
+    const baseProgressMap =
+      options?.baseProgressMap instanceof Map ? options.baseProgressMap : null;
     const db = await this.ensureOpen();
 
     return new Promise((resolve, reject) => {
@@ -621,13 +703,18 @@ export class VocaRepository {
       const progressStore = tx.objectStore(STORES.PROGRESS);
       const stageStore = tx.objectStore(STORES.STAGES);
 
+      /** @type {import("../models/types.js").StageRecord} */
+      let finalSavedStage = validatedStage;
       /** @type {import("../models/types.js").StageRecord | null} */
       let unlockedNextStage = null;
+      /** @type {import("../models/types.js").WordProgress[]} */
+      const savedProgressList = [];
 
       tx.oncomplete = () =>
         resolve({
-          savedStage: validatedStage,
+          savedStage: finalSavedStage,
           unlockedNextStage,
+          savedProgressList,
         });
       tx.onerror = () => {
         const reason = tx.error?.message ?? "트랜잭션 오류";
@@ -639,9 +726,45 @@ export class VocaRepository {
       };
 
       for (const progress of validatedProgress) {
-        progressStore.put(progress);
+        const getReq = progressStore.get(progress.itemId);
+        getReq.onsuccess = () => {
+          const merged = mergeLatestWordProgress(
+            getReq.result,
+            progress,
+            baseProgressMap?.get(progress.itemId) ?? null
+          );
+          savedProgressList.push(merged);
+          progressStore.put(merged);
+        };
       }
-      stageStore.put(validatedStage);
+
+      const stageReq = stageStore.get(validatedStage.stageNumber);
+      stageReq.onsuccess = () => {
+        const existingStage = stageReq.result;
+        if (existingStage) {
+          finalSavedStage = {
+            ...validatedStage,
+            isUnlocked: existingStage.isUnlocked || validatedStage.isUnlocked,
+            isFlashcardCompleted:
+              existingStage.isFlashcardCompleted ||
+              validatedStage.isFlashcardCompleted,
+            isFirstQuizPassed:
+              existingStage.isFirstQuizPassed ||
+              validatedStage.isFirstQuizPassed,
+            isCleared: existingStage.isCleared || validatedStage.isCleared,
+            bestFirstRate: Math.max(
+              existingStage.bestFirstRate ?? 0,
+              validatedStage.bestFirstRate
+            ),
+            bestCumulativeRate: Math.max(
+              existingStage.bestCumulativeRate ?? 0,
+              validatedStage.bestCumulativeRate
+            ),
+            stars: Math.max(existingStage.stars ?? 0, validatedStage.stars),
+          };
+        }
+        stageStore.put(finalSavedStage);
+      };
 
       if (shouldUnlockNext) {
         const nextReq = stageStore.get(validatedStage.stageNumber + 1);
@@ -696,11 +819,12 @@ export class VocaRepository {
   }
 
   /**
-   * 여러 단어의 학습 진도를 단일 트랜잭션으로 일괄 저장합니다.
+   * 여러 단어의 학습 진도를 저장 직전 최신 DB 값과 병합한 뒤 단일 트랜잭션으로 저장합니다.
    * @param {import("../models/types.js").WordProgress[]} progressList - 저장할 진도 배열
-   * @returns {Promise<void>} 저장 완료 Promise
+   * @param {{ baseProgressMap?: Map<string, import("../models/types.js").WordProgress> }} [options] - 병합 기준 옵션
+   * @returns {Promise<import("../models/types.js").WordProgress[]>} 병합 후 저장된 진도 목록
    */
-  async saveWordProgressBatch(progressList) {
+  async saveWordProgressBatch(progressList, options = {}) {
     if (!Array.isArray(progressList)) {
       throw new TypeError("progressList는 배열이어야 합니다.");
     }
@@ -709,16 +833,42 @@ export class VocaRepository {
       validateWordProgress(entry)
     );
     if (validatedList.length === 0) {
-      return;
+      return [];
     }
 
+    const baseProgressMap =
+      options?.baseProgressMap instanceof Map ? options.baseProgressMap : null;
     const db = await this.ensureOpen();
-    const tx = db.transaction([STORES.PROGRESS], "readwrite");
-    const store = tx.objectStore(STORES.PROGRESS);
-    for (const progress of validatedList) {
-      store.put(progress);
-    }
-    await waitForTransaction(tx, "진도 일괄 저장");
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORES.PROGRESS], "readwrite");
+      const store = tx.objectStore(STORES.PROGRESS);
+      /** @type {import("../models/types.js").WordProgress[]} */
+      const savedList = [];
+
+      tx.oncomplete = () => resolve(savedList);
+      tx.onerror = () => {
+        const reason = tx.error?.message ?? "트랜잭션 오류";
+        reject(new Error(`진도 일괄 저장 실패: ${reason}`));
+      };
+      tx.onabort = () => {
+        const reason = tx.error?.message ?? "트랜잭션 중단";
+        reject(new Error(`진도 일괄 저장 중단: ${reason}`));
+      };
+
+      for (const progress of validatedList) {
+        const getReq = store.get(progress.itemId);
+        getReq.onsuccess = () => {
+          const merged = mergeLatestWordProgress(
+            getReq.result,
+            progress,
+            baseProgressMap?.get(progress.itemId) ?? null
+          );
+          savedList.push(merged);
+          store.put(merged);
+        };
+      }
+    });
   }
 
   /**

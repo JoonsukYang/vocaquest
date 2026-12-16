@@ -194,6 +194,11 @@ export function registerUiFlowTests(runner) {
         host.querySelector(".flashcard-english").textContent,
         "alpha"
       );
+      assertEqual(
+        host.querySelector("#fc-known-btn").disabled,
+        true,
+        "뜻 확인 전에는 외웠어요 버튼 비활성화"
+      );
 
       host.querySelector("#fc-unknown-btn").click();
       assertEqual(completed, false);
@@ -207,12 +212,23 @@ export function registerUiFlowTests(runner) {
         host.querySelector(".flashcard-card").classList.contains("flipped"),
         "Space 키로 카드가 뒤집혀야 함"
       );
+      assertEqual(
+        host.querySelector("#fc-known-btn").disabled,
+        false,
+        "뜻 확인 후에는 외웠어요 버튼 활성화"
+      );
 
       host.querySelector("#fc-known-btn").click();
       assertEqual(
         host.querySelector(".flashcard-english").textContent,
         "alpha"
       );
+      assertEqual(
+        host.querySelector("#fc-known-btn").disabled,
+        true,
+        "다음 카드에서는 다시 뜻 확인 전까지 비활성화"
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "Space" }));
       host.querySelector("#fc-known-btn").click();
 
       await flushAsync();
@@ -221,6 +237,82 @@ export function registerUiFlowTests(runner) {
         host.querySelector("#fc-start-quiz-btn") !== null,
         "완료 후 1차 퀴즈 시작 버튼이 표시되어야 함"
       );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("flashcardView: 뜻 확인 전 → 키/오른쪽 스와이프 차단 및 단건 진도만 갱신", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "alpha",
+          korean: "알파",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "beta",
+          korean: "베타",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((i) => i.id),
+        isUnlocked: true,
+      });
+
+      const warnings = [];
+      const recordedBatches = [];
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items,
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+          decisionCooldownMs: 0,
+        },
+        {
+          onRecordProgress: async (batch) => {
+            recordedBatches.push(batch);
+            return batch;
+          },
+          onComplete: async () => {},
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: (msg) => warnings.push(msg),
+        }
+      );
+
+      // 뜻 확인 전 ArrowRight 차단
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", repeat: false })
+      );
+      assertEqual(host.querySelector(".flashcard-english").textContent, "alpha");
+      assertEqual(recordedBatches.length, 0);
+      assertTrue(warnings.length >= 1);
+
+      // 뒤집은 후 다시 앞면으로 돌려도 1회 이상 뜻을 확인했으므로 활성화 유지
+      host.querySelector("#fc-flip-btn").click();
+      assertEqual(host.querySelector("#fc-known-btn").disabled, false);
+      host.querySelector("#fc-flip-btn").click();
+      assertEqual(host.querySelector("#fc-known-btn").disabled, false);
+
+      host.querySelector("#fc-known-btn").click();
+      await flushAsync();
+      assertEqual(host.querySelector(".flashcard-english").textContent, "beta");
+      assertEqual(recordedBatches.length, 1);
+      assertEqual(recordedBatches[0].length, 1, "카드 1장당 해당 진도 1건만 저장");
+      assertEqual(recordedBatches[0][0].itemId, items[0].id);
     } finally {
       cleanup();
       host.remove();
@@ -279,17 +371,19 @@ export function registerUiFlowTests(runner) {
         }
       );
 
-      // 첫 클릭 -> "one"에서 "two"로 이동
+      // 첫 카드 뜻 확인 후 클릭 -> "one"에서 "two"로 이동
+      host.querySelector("#fc-flip-btn").click();
       host.querySelector("#fc-known-btn").click();
       assertEqual(host.querySelector(".flashcard-english").textContent, "two");
 
       // 50ms 뒤 빠른 더블탭 -> 무시되어 여전히 "two" 유지
       fakeNow += 50;
-      host.querySelector("#fc-known-btn").click();
+      host.querySelector("#fc-unknown-btn").click();
       assertEqual(host.querySelector(".flashcard-english").textContent, "two");
 
       // 250ms 경과 후 repeat 키 이벤트 -> 무시되어 여전히 "two" 유지
       fakeNow += 250;
+      host.querySelector("#fc-flip-btn").click();
       window.dispatchEvent(
         new KeyboardEvent("keydown", { key: "ArrowRight", repeat: true })
       );

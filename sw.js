@@ -1,4 +1,4 @@
-const CACHE_NAME = "vocaquest-shell-v7";
+const CACHE_NAME = "vocaquest-shell";
 
 const CORE_SHELL_ASSETS = [
   "./",
@@ -33,9 +33,23 @@ self.addEventListener("install", (event) => {
     caches
       .open(CACHE_NAME)
       .then(async (cache) => {
-        await cache.addAll(CORE_SHELL_ASSETS);
+        await Promise.all(
+          CORE_SHELL_ASSETS.map(async (url) => {
+            const response = await fetch(new Request(url, { cache: "no-cache" }));
+            if (!response.ok) {
+              throw new Error(`Asset fetch failed (${response.status}): ${url}`);
+            }
+            await cache.put(url, response);
+          })
+        );
         const iconResults = await Promise.allSettled(
-          OPTIONAL_PNG_ICONS.map((url) => cache.add(url))
+          OPTIONAL_PNG_ICONS.map(async (url) => {
+            const response = await fetch(new Request(url, { cache: "no-cache" }));
+            if (!response.ok) {
+              throw new Error(`Icon fetch failed (${response.status}): ${url}`);
+            }
+            await cache.put(url, response);
+          })
         );
         iconResults.forEach((res, idx) => {
           if (res.status === "rejected") {
@@ -102,38 +116,52 @@ async function networkFirstWithCache(request) {
 }
 
 /**
- * 캐시 우선 전략: 캐시된 셸 자산을 즉시 반환하고, 없을 때만 네트워크 요청 후 캐시에 저장합니다.
+ * Stale-While-Revalidate 전략: 캐시된 리소스를 즉시 반환하고,
+ * 백그라운드에서 네트워크(no-cache)로 최신 파일을 받아 프로덕션 캐시를 자동 갱신합니다.
+ * @param {FetchEvent} event - Fetch 이벤트
  * @param {Request} request - Fetch 요청 객체
  * @returns {Promise<Response>} HTTP 응답
  */
-async function cacheFirstWithNetworkFallback(request) {
+async function staleWhileRevalidateWithCache(event, request) {
   const cached = await caches.match(request);
+
+  const revalidatePromise = fetch(request, { cache: "no-cache" })
+    .then(async (networkResponse) => {
+      if (networkResponse && networkResponse.ok) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(request, networkResponse.clone());
+      }
+      return networkResponse;
+    })
+    .catch((networkError) => {
+      if (!cached) {
+        console.warn("[ServiceWorker Fetch Failed]", request.url, networkError);
+      }
+      return null;
+    });
+
   if (cached) {
+    event.waitUntil(revalidatePromise);
     return cached;
   }
 
-  try {
-    const networkResponse = await fetch(request);
-    if (networkResponse && networkResponse.ok) {
-      const cache = await caches.open(CACHE_NAME);
-      cache.put(request, networkResponse.clone());
-    }
+  const networkResponse = await revalidatePromise;
+  if (networkResponse) {
     return networkResponse;
-  } catch (networkError) {
-    if (request.mode === "navigate") {
-      const shellFallback = await caches.match("./index.html");
-      if (shellFallback) {
-        return shellFallback;
-      }
-    }
-
-    console.warn("[ServiceWorker Fetch Failed]", request.url, networkError);
-    return new Response("오프라인 상태이며 캐시된 리소스가 없습니다.", {
-      status: 503,
-      statusText: "Service Unavailable",
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-    });
   }
+
+  if (request.mode === "navigate") {
+    const shellFallback = await caches.match("./index.html");
+    if (shellFallback) {
+      return shellFallback;
+    }
+  }
+
+  return new Response("오프라인 상태이며 캐시된 리소스가 없습니다.", {
+    status: 503,
+    statusText: "Service Unavailable",
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
 }
 
 self.addEventListener("fetch", (event) => {
@@ -155,9 +183,10 @@ self.addEventListener("fetch", (event) => {
     self.location.hostname === "localhost" ||
     self.location.hostname === "127.0.0.1";
 
-  event.respondWith(
-    isLocalDev
-      ? networkFirstWithCache(request)
-      : cacheFirstWithNetworkFallback(request)
-  );
+  if (isLocalDev || request.mode === "navigate") {
+    event.respondWith(networkFirstWithCache(request));
+    return;
+  }
+
+  event.respondWith(staleWhileRevalidateWithCache(event, request));
 });

@@ -64,6 +64,8 @@ export function renderFlashcardView(container, params, handlers) {
   let isCompleted = false;
   let isProcessingDecision = false;
   let lastDecisionAt = -Infinity;
+  /** @type {{ type: "decision", known: boolean } | { type: "complete" } | null} */
+  let pendingRetryAction = null;
 
   container.innerHTML = "";
 
@@ -145,6 +147,19 @@ export function renderFlashcardView(container, params, handlers) {
 
   controls.append(unknownBtn, flipBtn, knownBtn);
 
+  const saveErrorBox = document.createElement("div");
+  saveErrorBox.id = "flashcard-save-error";
+  saveErrorBox.className = "error-banner";
+  saveErrorBox.setAttribute("role", "alert");
+  saveErrorBox.hidden = true;
+  const saveErrorText = document.createElement("span");
+  const saveRetryBtn = document.createElement("button");
+  saveRetryBtn.type = "button";
+  saveRetryBtn.id = "flashcard-save-retry-btn";
+  saveRetryBtn.className = "btn btn-secondary";
+  saveRetryBtn.textContent = "저장 다시 시도";
+  saveErrorBox.append(saveErrorText, saveRetryBtn);
+
   const shortcutHint = document.createElement("div");
   shortcutHint.className = "shortcut-hint";
   shortcutHint.textContent =
@@ -163,6 +178,7 @@ export function renderFlashcardView(container, params, handlers) {
     track,
     cardHost,
     controls,
+    saveErrorBox,
     shortcutHint,
     cardLiveRegion
   );
@@ -231,12 +247,98 @@ export function renderFlashcardView(container, params, handlers) {
   }
 
   /**
-   * 현재 카드를 '외웠어요' 또는 '몰라요'로 처리하고 다음 카드를 표시합니다.
-   * 빠른 더블탭 및 비동기 재진입으로 카드 2장이 한꺼번에 넘어가는 것을 방지합니다.
-   * @param {boolean} known - 숙지 여부 (true: 완료 처리, false: 대기열 뒤로 이동)
+   * 저장 실패 오류 배너를 숨깁니다.
+   * @returns {void}
+   */
+  function hideSaveError() {
+    saveErrorBox.hidden = true;
+    saveErrorText.textContent = "";
+  }
+
+  /**
+   * 저장 실패 오류 배너와 재시도 버튼을 표시합니다.
+   * @param {string} message - 사용자에게 표시할 오류 메시지
+   * @returns {void}
+   */
+  function showSaveError(message) {
+    saveErrorText.textContent = message;
+    saveErrorBox.hidden = false;
+  }
+
+  /**
+   * 10개 숙지 완료 저장을 시도하고, 성공 시에만 완료 화면으로 전환합니다.
+   * 실패 시 isCompleted를 false로 유지하고 재시도 버튼을 제공합니다.
    * @returns {Promise<void>}
    */
-  async function handleCardDecision(known) {
+  async function performCompletion() {
+    try {
+      await handlers.onComplete();
+    } catch (error) {
+      console.error("[Flashcard Complete Save Error]", error);
+      isCompleted = false;
+      pendingRetryAction = { type: "complete" };
+      showSaveError(
+        `완료 저장 중 오류가 발생했습니다. 저장을 다시 시도해 주세요: ${error.message}`
+      );
+      return;
+    }
+
+    pendingRetryAction = null;
+    hideSaveError();
+    isCompleted = true;
+    speechService.stop();
+    renderCompleteScreen();
+  }
+
+  /**
+   * 완료 저장 재시도를 처리합니다.
+   * @returns {Promise<void>}
+   */
+  async function retryCompletion() {
+    if (isProcessingDecision) {
+      return;
+    }
+    isProcessingDecision = true;
+    hideSaveError();
+    try {
+      await performCompletion();
+    } catch (error) {
+      console.error("[Flashcard Complete Retry Error]", error);
+      pendingRetryAction = { type: "complete" };
+      showSaveError(
+        `완료 저장 중 오류가 발생했습니다. 저장을 다시 시도해 주세요: ${error.message}`
+      );
+    } finally {
+      isProcessingDecision = false;
+    }
+  }
+
+  /**
+   * 카드 결정 처리의 Promise를 항상 catch해 unhandled rejection 없이 오류 UI를 표시합니다.
+   * @param {boolean} known - 숙지 여부
+   * @param {boolean} [skipCooldown] - 쿨다운 검사를 건너뛸지 여부(재시도용)
+   * @returns {void}
+   */
+  function startDecision(known, skipCooldown = false) {
+    void handleCardDecision(known, skipCooldown).catch((error) => {
+      console.error("[Flashcard Decision Error]", error);
+      pendingRetryAction = { type: "decision", known };
+      showSaveError(
+        `카드 처리 중 오류가 발생했습니다. 저장을 다시 시도해 주세요: ${error.message}`
+      );
+    });
+  }
+
+  /**
+   * 현재 카드를 '외웠어요' 또는 '몰라요'로 처리하고 다음 카드를 표시합니다.
+   * 빠른 더블탭 및 비동기 재진입으로 카드 2장이 한꺼번에 넘어가는 것을 방지합니다.
+   * 단건 진도 저장 또는 완료 저장이 실패하면 카드/완료 상태를 진행시키지 않고
+   * 오류 배너와 "저장 다시 시도" 버튼을 표시합니다.
+   * @param {boolean} known - 숙지 여부 (true: 완료 처리, false: 대기열 뒤로 이동)
+   * @param {boolean} [skipCooldown] - 쿨다운 검사를 건너뛸지 여부(재시도용)
+   * @returns {Promise<void>}
+   */
+  async function handleCardDecision(known, skipCooldown = false) {
     if (isCompleted || isProcessingDecision || queue.length === 0) {
       return;
     }
@@ -246,7 +348,11 @@ export function renderFlashcardView(container, params, handlers) {
     }
 
     const now = nowFn();
-    if (decisionCooldownMs > 0 && now - lastDecisionAt < decisionCooldownMs) {
+    if (
+      !skipCooldown &&
+      decisionCooldownMs > 0 &&
+      now - lastDecisionAt < decisionCooldownMs
+    ) {
       return;
     }
 
@@ -254,7 +360,8 @@ export function renderFlashcardView(container, params, handlers) {
     lastDecisionAt = now;
 
     try {
-      const current = queue.shift();
+      const current = queue[0];
+      let updatedProgress = null;
 
       // 설정한 기록 방식에 따라 카드 결정을 진도에 반영합니다.
       if (
@@ -262,7 +369,7 @@ export function renderFlashcardView(container, params, handlers) {
         typeof handlers.onRecordProgress === "function"
       ) {
         const before = workingProgress.get(current.id) ?? null;
-        const updated =
+        updatedProgress =
           flashcardRecordMode === "grade"
             ? applyAnswerToProgress(
                 before,
@@ -272,9 +379,13 @@ export function renderFlashcardView(container, params, handlers) {
                 settings
               )
             : applyExposureToProgress(before, current.id);
-        workingProgress.set(current.id, updated);
         try {
-          const savedList = await handlers.onRecordProgress([updated]);
+          const savedList = await handlers.onRecordProgress([
+            updatedProgress,
+          ]);
+          if (updatedProgress) {
+            workingProgress.set(current.id, updatedProgress);
+          }
           if (Array.isArray(savedList)) {
             for (const saved of savedList) {
               workingProgress.set(saved.itemId, saved);
@@ -282,12 +393,18 @@ export function renderFlashcardView(container, params, handlers) {
           }
         } catch (error) {
           console.error("[Flashcard Progress Save Error]", error);
-          handlers.onSpeechWarning(
-            `학습 기록 저장 중 오류가 발생했습니다: ${error.message}`
+          pendingRetryAction = { type: "decision", known };
+          showSaveError(
+            `학습 기록 저장 중 오류가 발생했습니다. 저장을 다시 시도해 주세요: ${error.message}`
           );
+          return;
         }
       }
 
+      pendingRetryAction = null;
+      hideSaveError();
+
+      queue.shift();
       if (known) {
         knownIds.add(current.id);
       } else {
@@ -299,10 +416,7 @@ export function renderFlashcardView(container, params, handlers) {
       syncKnownAvailability();
 
       if (queue.length === 0) {
-        isCompleted = true;
-        speechService.stop();
-        await handlers.onComplete();
-        renderCompleteScreen();
+        await performCompletion();
         return;
       }
 
@@ -548,9 +662,9 @@ export function renderFlashcardView(container, params, handlers) {
       rightStamp.style.opacity = "0";
 
       if (currentDx <= -85) {
-        handleCardDecision(false);
+        startDecision(false);
       } else if (currentDx >= 85) {
-        handleCardDecision(true);
+        startDecision(true);
       } else if (Math.abs(currentDx) < 10) {
         toggleFlip();
       }
@@ -563,8 +677,24 @@ export function renderFlashcardView(container, params, handlers) {
     cardLiveRegion.textContent = `남은 카드 ${queue.length}장 중 현재 단어: ${item.english}`;
   }
 
-  unknownBtn.addEventListener("click", () => handleCardDecision(false));
-  knownBtn.addEventListener("click", () => handleCardDecision(true));
+  saveRetryBtn.addEventListener("click", () => {
+    if (isProcessingDecision) {
+      return;
+    }
+    const action = pendingRetryAction;
+    if (!action) {
+      hideSaveError();
+      return;
+    }
+    if (action.type === "complete") {
+      void retryCompletion();
+    } else {
+      startDecision(action.known, true);
+    }
+  });
+
+  unknownBtn.addEventListener("click", () => startDecision(false));
+  knownBtn.addEventListener("click", () => startDecision(true));
   flipBtn.addEventListener("click", () => toggleFlip());
 
   /**
@@ -582,14 +712,25 @@ export function renderFlashcardView(container, params, handlers) {
     }
 
     if (event.code === "Space") {
+      // 버튼/링크 등 포커스된 대화형 요소의 기본 Space 동작(클릭)을 가로채지 않습니다.
+      const target = event.target;
+      const isInteractive =
+        target &&
+        typeof target.closest === "function" &&
+        target.closest(
+          "button, a, input, textarea, select, [role='button'], [contenteditable='true']"
+        );
+      if (isInteractive) {
+        return;
+      }
       event.preventDefault();
       toggleFlip();
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      handleCardDecision(false);
+      startDecision(false);
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      handleCardDecision(true);
+      startDecision(true);
     } else if (event.key.toLowerCase() === "a" && queue.length > 0) {
       event.preventDefault();
       playPronunciation(queue[0].english);

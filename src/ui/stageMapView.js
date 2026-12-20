@@ -1,4 +1,5 @@
 
+import { SAMPLE_DECK_ITEM_COUNT } from "../core/csvImporter.js";
 import {
   canStartFirstQuiz,
   resolveCumulativeAllowedWrongCount,
@@ -62,14 +63,13 @@ export function renderStageMapView(container, state, handlers) {
     heading.textContent = "아직 등록된 단어장이 없습니다";
 
     const desc = document.createElement("p");
-    desc.textContent =
-      "샘플 단어장(Day#1~2, 총 60단어 · 6스테이지)을 불러와 바로 시작하거나, 상단 VocaQuest 로고를 5번 연속 클릭해 부모님 히든 메뉴에서 개인 CSV 단어장을 등록할 수 있습니다.";
+    desc.textContent = `샘플 단어장(Day#1~2, 총 ${SAMPLE_DECK_ITEM_COUNT}단어 · 6스테이지)을 불러와 바로 시작하거나, 상단 VocaQuest 로고를 5번 연속 클릭해 부모님 히든 메뉴에서 개인 CSV 단어장을 등록할 수 있습니다.`;
 
     const loadBtn = document.createElement("button");
     loadBtn.type = "button";
     loadBtn.id = "load-sample-csv-btn";
     loadBtn.className = "btn btn-primary";
-    loadBtn.textContent = "샘플 단어장(60단어) 불러오기";
+    loadBtn.textContent = `샘플 단어장(${SAMPLE_DECK_ITEM_COUNT}단어) 불러오기`;
     loadBtn.addEventListener("click", async () => {
       loadBtn.disabled = true;
       loadBtn.textContent = "불러오는 중…";
@@ -77,7 +77,7 @@ export function renderStageMapView(container, state, handlers) {
         await handlers.onLoadSampleCsv();
       } finally {
         loadBtn.disabled = false;
-        loadBtn.textContent = "샘플 단어장(60단어) 불러오기";
+        loadBtn.textContent = `샘플 단어장(${SAMPLE_DECK_ITEM_COUNT}단어) 불러오기`;
       }
     });
 

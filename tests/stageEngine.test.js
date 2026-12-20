@@ -140,7 +140,6 @@ export function registerStageEngineTests(runner) {
       stage2FirstPass.updatedStage,
       7,
       10,
-      100,
       settings
     );
     assertEqual(cumFail.passed, false);
@@ -151,7 +150,6 @@ export function registerStageEngineTests(runner) {
       stage2FirstPass.updatedStage,
       9,
       10,
-      100,
       settings
     );
     assertEqual(cumPass.passed, true);
@@ -195,7 +193,6 @@ export function registerStageEngineTests(runner) {
         first90.updatedStage,
         7,
         10,
-        90,
         strictSettings
       ).passed,
       true
@@ -359,11 +356,11 @@ export function registerStageEngineTests(runner) {
 
     // 100문제 중 10문제까지는 오답을 허용하고 11문제부터는 통과하지 못합니다.
     assertEqual(
-      evaluateCumulativeQuizOutcome(stage, 90, 100, 100, settings).passed,
+      evaluateCumulativeQuizOutcome(stage, 90, 100, settings).passed,
       true
     );
     assertEqual(
-      evaluateCumulativeQuizOutcome(stage, 89, 100, 100, settings).passed,
+      evaluateCumulativeQuizOutcome(stage, 89, 100, settings).passed,
       false
     );
 
@@ -374,7 +371,6 @@ export function registerStageEngineTests(runner) {
       stage,
       0,
       3,
-      100,
       settings
     );
     assertEqual(smallPoolOutcome.passed, true);
@@ -584,5 +580,157 @@ export function registerStageEngineTests(runner) {
     );
     assertEqual(picked[0].id, "due_word");
   });
+  runner.test("gradeKoreanAnswer: 복수 뜻 입력도 구분자 분리 후 하나라도 맞으면 정답", () => {
+    assertTrue(
+      gradeKoreanAnswer("성취, 이루다", "성취하다; 이루다").isCorrect,
+      "쉼표로 나열한 복수 뜻 입력 인정"
+    );
+    assertTrue(
+      gradeKoreanAnswer("성취하다 / 이루다", "성취하다; 이루다").isCorrect,
+      "슬래시로 나열한 복수 뜻 입력 인정"
+    );
+    assertTrue(
+      gradeKoreanAnswer("성취하다, 바나나", "성취하다; 이루다").isCorrect,
+      "나열한 뜻 중 하나만 일치해도 정답"
+    );
+    assertEqual(
+      gradeKoreanAnswer("바나나, 사과", "성취하다; 이루다").isCorrect,
+      false,
+      "어떤 뜻도 일치하지 않으면 오답"
+    );
+    const blank = gradeKoreanAnswer(" , ; ", "성취하다");
+    assertEqual(blank.isBlank, true);
+    assertEqual(blank.isCorrect, false);
+  });
+
+  runner.test("정답률 경계: 표시는 반올림, 통과 판정은 실제 비율 정확 비교", () => {
+    const settings = createDefaultSettings({ firstQuizPassPercent: 80 });
+    const stage = createStageRecord({
+      stageNumber: 1,
+      dayNumber: 1,
+      stageIndexInDay: 1,
+      itemIds: ["w1", "w2"],
+      isUnlocked: true,
+    });
+
+    // 199/250 = 79.6% -> 표시는 80%로 반올림되지만 실제 비율은 80% 미만이므로 불통과
+    const almost = evaluateFirstQuizOutcome(stage, 199, 250, false, settings);
+    assertEqual(almost.accuracyPercent, 80);
+    assertEqual(almost.passed, false);
+    assertEqual(almost.updatedStage.isCleared, false);
+    assertEqual(calculateAccuracyPercent(199, 250), 80);
+
+    // 4/5 = 정확히 80% 통과
+    const exact = evaluateFirstQuizOutcome(stage, 4, 5, false, settings);
+    assertEqual(exact.accuracyPercent, 80);
+    assertEqual(exact.passed, true);
+
+    // 2/3 = 66.67% -> 67% 표시, 불통과
+    const low = evaluateFirstQuizOutcome(stage, 2, 3, false, settings);
+    assertEqual(low.accuracyPercent, 67);
+    assertEqual(low.passed, false);
+
+    // 89.9%는 표시가 90%여도 90% 기준 미달
+    const strict = createDefaultSettings({ firstQuizPassPercent: 90 });
+    const strictAlmost = evaluateFirstQuizOutcome(
+      stage,
+      899,
+      1000,
+      false,
+      strict
+    );
+    assertEqual(strictAlmost.accuracyPercent, 90);
+    assertEqual(strictAlmost.passed, false);
+  });
+
+  runner.test("buildTypingHint: 비-BMP 문자도 코드 포인트 기준 글자 수로 계산", () => {
+    assertEqual(buildTypingHint("😀", 1), "_ (1글자)");
+    assertEqual(buildTypingHint("😀😀", 2), "😀 _ (2글자)");
+    assertEqual(buildTypingHint("😀😀", 1), "😀 _ (2글자)");
+  });
+
+  runner.test("pickCumulativeItems: due 부족 시 future 보충에도 오답 가중치 랜덤 반영", () => {
+    const nowMs = Date.parse("2026-01-10T00:00:00.000Z");
+    const pastIso = "2026-01-09T00:00:00.000Z";
+    const futureIso = "2026-01-20T00:00:00.000Z";
+
+    const dueItem = createVocabularyItem({
+      id: "due",
+      dayNumber: 1,
+      itemType: "word",
+      english: "due",
+      korean: "기한",
+    });
+    const pool = [dueItem];
+    const progressMap = new Map([
+      [
+        "due",
+        { ...createWordProgress("due"), dueAt: pastIso },
+      ],
+    ]);
+    for (let i = 1; i <= 9; i += 1) {
+      const id = `future_clean_${i}`;
+      pool.push(
+        createVocabularyItem({
+          id,
+          dayNumber: 1,
+          itemType: "word",
+          english: `clean${i}`,
+          korean: `정상${i}`,
+        })
+      );
+      progressMap.set(id, {
+        ...createWordProgress(id),
+        dueAt: futureIso,
+      });
+    }
+    const hardId = "future_hard";
+    pool.push(
+      createVocabularyItem({
+        id: hardId,
+        dayNumber: 1,
+        itemType: "word",
+        english: "trouble",
+        korean: "곤란",
+      })
+    );
+    progressMap.set(hardId, {
+      ...createWordProgress(hardId),
+      wrongCount: 6,
+      streak: 0,
+      dueAt: futureIso,
+    });
+
+    const rng = createSeededRandom(2026);
+    let hardPicked = 0;
+    let cleanPicked = 0;
+    for (let trial = 0; trial < 200; trial += 1) {
+      const picked = pickCumulativeItems(
+        pool,
+        progressMap,
+        4,
+        2.5,
+        rng,
+        { nowMs }
+      );
+      const ids = picked.map((item) => item.id);
+      assertTrue(ids.includes("due"), "due 단어는 항상 우선 포함되어야 함");
+      if (ids.includes(hardId)) {
+        hardPicked += 1;
+      }
+      if (ids.includes("future_clean_1")) {
+        cleanPicked += 1;
+      }
+    }
+    assertTrue(
+      hardPicked >= 90,
+      `future 보충에서도 오답 단어가 가중 추출되어야 함 (실제: ${hardPicked})`
+    );
+    assertTrue(
+      hardPicked > cleanPicked * 2,
+      `오답 단어(${hardPicked})가 일반 단어(${cleanPicked})보다 자주 선택되어야 함`
+    );
+  });
+
 }
 

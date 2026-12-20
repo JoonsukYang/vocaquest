@@ -105,6 +105,31 @@
 const VALID_QUIZ_DIRECTIONS = ["mixed", "ko_to_en", "en_to_ko"];
 
 /**
+ * 단어장 중복 판정과 재가져오기 ID 매칭에서 공통으로 사용하는 영어 표현 정규화입니다.
+ * 앞뒤 공백 제거, 소문자 변환, 연속 공백 1칸 축소를 적용합니다.
+ * @param {string} english - 원본 영어 단어/관용구
+ * @returns {string} 정규화된 영어 표현
+ * @throws {TypeError} 문자열이 아닐 때 발생
+ */
+export function normalizeVocabularyEnglish(english) {
+  if (typeof english !== "string") {
+    throw new TypeError("english는 문자열이어야 합니다.");
+  }
+  return english.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Day 번호와 정규화된 영어 표현으로 단어 매칭 키를 생성합니다.
+ * CSV 파서 중복 검사와 DB 병합 ID 재사용이 동일한 기준을 쓰도록 합니다.
+ * @param {number} dayNumber - Day 번호
+ * @param {string} english - 영어 단어/관용구
+ * @returns {string} Day와 정규화 영어 표현을 결합한 매칭 키
+ */
+export function buildVocabularyMatchKey(dayNumber, english) {
+  return `${dayNumber}::${normalizeVocabularyEnglish(english)}`;
+}
+
+/**
  * 암호학적으로 안전한 UUID v4 문자열을 생성합니다.
  * HTTP(LAN IP) 환경에서도 동작하도록 crypto.getRandomValues 폴백을 지원합니다.
  * @returns {string} UUID v4 문자열

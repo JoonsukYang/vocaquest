@@ -1,5 +1,9 @@
 
-import { MAX_CSV_BYTES, importCsvBytes } from "../core/csvImporter.js";
+import {
+  MAX_CSV_BYTES,
+  SAMPLE_DECK_ITEM_COUNT,
+  importCsvBytes,
+} from "../core/csvImporter.js";
 import {
   changeHiddenPin,
   getPinLockoutStatus,
@@ -768,6 +772,7 @@ export function renderHiddenMenuView(container, state, handlers) {
   csvFileInput.accept = ".csv,text/csv";
   csvFileInput.className = "field-input";
   csvFileInput.style.flex = "1";
+  csvFileInput.setAttribute("aria-label", "CSV 파일 선택");
 
   const downloadTemplateBtn = document.createElement("button");
   downloadTemplateBtn.type = "button";
@@ -1068,15 +1073,19 @@ export function renderHiddenMenuView(container, state, handlers) {
     }
   });
 
-  const restoreLabel = document.createElement("label");
-  restoreLabel.className = "btn btn-secondary";
-  restoreLabel.textContent = "JSON 백업에서 복원";
+  const restoreBtn = document.createElement("button");
+  restoreBtn.type = "button";
+  restoreBtn.id = "hidden-restore-json-btn";
+  restoreBtn.className = "btn btn-secondary";
+  restoreBtn.textContent = "JSON 백업에서 복원";
   const restoreInput = document.createElement("input");
   restoreInput.type = "file";
   restoreInput.id = "hidden-restore-json-input";
   restoreInput.accept = ".json,application/json";
   restoreInput.hidden = true;
-  restoreLabel.appendChild(restoreInput);
+  restoreBtn.addEventListener("click", () => {
+    restoreInput.click();
+  });
 
   restoreInput.addEventListener("change", async () => {
     const file = restoreInput.files?.[0];
@@ -1175,7 +1184,7 @@ export function renderHiddenMenuView(container, state, handlers) {
     }
   });
 
-  backupRow.append(exportBtn, restoreLabel);
+  backupRow.append(exportBtn, restoreBtn, restoreInput);
 
   // 암호 설정/변경 폼 (백업 복원 등으로 PIN 미설정 상태면 등록 모드로 동작)
   const pinSecurityWarning = getPinSecurityWarning();
@@ -1274,11 +1283,11 @@ export function renderHiddenMenuView(container, state, handlers) {
   resetSampleBtn.type = "button";
   resetSampleBtn.id = "hidden-reset-sample-btn";
   resetSampleBtn.className = "btn btn-danger-outline";
-  resetSampleBtn.textContent = "샘플 단어장(60단어)으로 재설정";
+  resetSampleBtn.textContent = `샘플 단어장(${SAMPLE_DECK_ITEM_COUNT}단어)으로 재설정`;
   resetSampleBtn.addEventListener("click", () => {
     showInlineConfirm(
       confirmSlot,
-      "현재 단어장과 학습 기록이 샘플(60단어)로 교체됩니다. 계속할까요?",
+      `현재 단어장과 학습 기록이 샘플(${SAMPLE_DECK_ITEM_COUNT}단어)로 교체됩니다. 계속할까요?`,
       async () => {
         await handlers.onResetSample();
         if (isMounted) {
@@ -1488,12 +1497,24 @@ function showPreviewConfirm(slot, { promptText, previewLines = [], onConfirm }) 
   yesBtn.type = "button";
   yesBtn.className = "btn btn-danger";
   yesBtn.textContent = "예, 실행합니다";
+
+  const confirmError = document.createElement("div");
+  confirmError.className = "error-banner";
+  confirmError.setAttribute("role", "alert");
+  confirmError.hidden = true;
+
   yesBtn.addEventListener("click", async () => {
     yesBtn.disabled = true;
+    confirmError.hidden = true;
+    confirmError.textContent = "";
     try {
       await onConfirm();
       slot.hidden = true;
       slot.innerHTML = "";
+    } catch (error) {
+      console.error("[Confirm Action Error]", error);
+      confirmError.textContent = `작업 실패 (기존 데이터 유지됨): ${error.message}`;
+      confirmError.hidden = false;
     } finally {
       yesBtn.disabled = false;
     }
@@ -1509,7 +1530,7 @@ function showPreviewConfirm(slot, { promptText, previewLines = [], onConfirm }) 
   });
 
   btnGroup.append(yesBtn, cancelBtn);
-  elementsToAppend.push(btnGroup);
+  elementsToAppend.push(btnGroup, confirmError);
   slot.append(...elementsToAppend);
 }
 

@@ -303,7 +303,7 @@ export function renderQuizView(container, params, handlers) {
 
     const inlineNotice = document.createElement("div");
     inlineNotice.className = "shortcut-hint";
-    inlineNotice.style.color = "var(--danger)";
+    inlineNotice.style.color = "var(--danger-text)";
     inlineNotice.style.textAlign = "left";
     inlineNotice.hidden = true;
 

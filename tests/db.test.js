@@ -661,5 +661,347 @@ export function registerDbTests(runner) {
     repoTabA.close();
     repoTabB.close();
   });
+  runner.test("IndexedDB: saveStageAndUnlockNext가 오래된 스냅샷으로 최신 통과/클리어/별점/해금을 덮어쓰지 않음", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    try {
+      const report = parseCsvText(buildTestDayCsv(1));
+      await repo.importDeck(report.items, report.stages, {
+        mode: "replace_all",
+      });
+      const initialStage1 = await repo.getStage(1);
+      const initialStage2 = await repo.getStage(2);
+      assertEqual(initialStage2.isUnlocked, false);
+
+      const latestStage1 = {
+        ...initialStage1,
+        isFlashcardCompleted: true,
+        isFirstQuizPassed: true,
+        isCleared: true,
+        bestFirstRate: 95,
+        bestCumulativeRate: 88,
+        stars: 3,
+      };
+      await repo.saveStageAndUnlockNext(latestStage1, true);
+
+      // 최신 상태를 모르는 오래된 스냅샷(모든 플래그 false, 점수 0) 저장
+      const mergedResult = await repo.saveStageAndUnlockNext(
+        { ...initialStage1, itemIds: [...initialStage1.itemIds] },
+        false
+      );
+      assertEqual(mergedResult.savedStage.isFlashcardCompleted, true);
+      assertEqual(mergedResult.savedStage.isFirstQuizPassed, true);
+      assertEqual(mergedResult.savedStage.isCleared, true);
+      assertEqual(mergedResult.savedStage.bestFirstRate, 95);
+      assertEqual(mergedResult.savedStage.bestCumulativeRate, 88);
+      assertEqual(mergedResult.savedStage.stars, 3);
+      assertDeepEqual(
+        mergedResult.savedStage.itemIds,
+        initialStage1.itemIds,
+        "itemIds는 최신 DB 레코드 값 유지"
+      );
+
+      const storedStage1 = await repo.getStage(1);
+      const storedStage2 = await repo.getStage(2);
+      assertEqual(storedStage1.isCleared, true);
+      assertEqual(storedStage1.stars, 3);
+      assertEqual(storedStage2.isUnlocked, true, "다음 스테이지 해금 유지");
+
+      // 다른 탭에서 단어 구성이 바뀐 오래된 스냅샷은 거부하고 DB를 유지
+      await assertRejects(
+        () =>
+          repo.saveStageAndUnlockNext(
+            {
+              ...initialStage1,
+              itemIds: ["stale-changed-item-id"],
+              isCleared: false,
+            },
+            false
+          ),
+        Error
+      );
+      const afterStale = await repo.getStage(1);
+      assertDeepEqual(afterStale.itemIds, initialStage1.itemIds);
+      assertEqual(afterStale.isCleared, true);
+    } finally {
+      repo.close();
+    }
+  });
+
+  runner.test("IndexedDB: 동시 merge_by_day import에서도 양쪽 Day 데이터 보존 및 중복 ID 없음", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repoA = new VocaRepository(TEST_DB_NAME);
+    const repoB = new VocaRepository(TEST_DB_NAME);
+    try {
+      const day1 = parseCsvText(buildTestDayCsv(1));
+      const day2 = parseCsvText(buildTestDayCsv(2));
+      await Promise.all([
+        repoA.importDeck(day1.items, day1.stages, { mode: "merge_by_day" }),
+        repoB.importDeck(day2.items, day2.stages, { mode: "merge_by_day" }),
+      ]);
+
+      const items = await repoA.getAllVocabularyItems();
+      const stages = await repoA.getAllStages();
+      assertEqual(items.length, 60, "두 Day의 단어 60개가 모두 보존되어야 함");
+      assertEqual(stages.length, 6, "두 Day의 스테이지 6개가 모두 보존되어야 함");
+      assertEqual(new Set(items.map((item) => item.id)).size, 60);
+      const itemIdSet = new Set(items.map((item) => item.id));
+      assertEqual(
+        new Set(stages.flatMap((stage) => stage.itemIds)).size, 60,
+        "스테이지에 배정된 단어 ID도 중복 없이 60개"
+      );
+      for (const stage of stages) {
+        assertEqual(new Set(stage.itemIds).size, stage.itemIds.length);
+        for (const itemId of stage.itemIds) {
+          assertTrue(itemIdSet.has(itemId), "모든 스테이지 참조가 유효해야 함");
+        }
+      }
+    } finally {
+      repoA.close();
+      repoB.close();
+    }
+  });
+
+  runner.test("IndexedDB: importDeck 정규화 중복 remap 시 중복 ID 거부 및 기존 데이터 유지", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    try {
+      const report = parseCsvText(
+        "day,type,english,korean\n1,idiom,give up,포기하다"
+      );
+      assertEqual(report.errors.length, 0);
+      await repo.importDeck(report.items, report.stages, {
+        mode: "replace_all",
+      });
+      const existingItem = report.items[0];
+      const dupA = { ...existingItem, id: "dup-a" };
+      const dupB = { ...existingItem, id: "dup-b" };
+      const duplicateStage = {
+        ...report.stages[0],
+        itemIds: ["dup-a", "dup-b"],
+      };
+      await assertRejects(
+        () =>
+          repo.importDeck([dupA, dupB], [duplicateStage], {
+            mode: "merge_by_day",
+          }),
+        RangeError
+      );
+      const items = await repo.getAllVocabularyItems();
+      const stages = await repo.getAllStages();
+      assertEqual(items.length, 1);
+      assertEqual(items[0].id, existingItem.id);
+      assertDeepEqual(stages[0].itemIds, [existingItem.id]);
+    } finally {
+      repo.close();
+    }
+  });
+
+  runner.test("mergeLatestWordProgress: 두 탭 정답/오답 병합 시 보수적 SRS 정책 일치", () => {
+    const base = {
+      ...createWordProgress("word-policy"),
+      correctCount: 1,
+      wrongCount: 0,
+      streak: 1,
+      repetitions: 1,
+      exposures: 1,
+      intervalDays: 3,
+      dueAt: "2026-12-15T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T00:00:00.000Z",
+      isMastered: false,
+    };
+    const tabBKnown = {
+      ...base,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 7,
+      dueAt: "2026-12-20T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T01:00:00.000Z",
+    };
+    const tabAWrong = {
+      ...base,
+      wrongCount: 1,
+      streak: 0,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 1,
+      dueAt: "2026-12-11T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T02:00:00.000Z",
+      isMastered: false,
+    };
+    const merged = mergeLatestWordProgress(tabBKnown, tabAWrong, base);
+    assertEqual(merged.correctCount, 2, "정답 카운트 합산");
+    assertEqual(merged.wrongCount, 1, "오답 카운트 합산");
+    assertEqual(merged.repetitions, 3);
+    assertEqual(merged.exposures, 3);
+    assertEqual(merged.streak, 0, "오답 충돌 시 연속 정답 초기화");
+    assertEqual(merged.intervalDays, 0, "오답 충돌 시 간격 초기화");
+    assertEqual(merged.isMastered, false);
+    assertEqual(merged.dueAt, "2026-12-11T00:00:00.000Z", "더 이른 기한 사용");
+    assertEqual(merged.lastStudiedAt, "2026-12-10T02:00:00.000Z");
+
+    // 정답만 증가한 두 탭은 카운트 합산 + 최신 lastStudiedAt 쪽 SRS 상태 사용(문서화된 한계)
+    const tabBOnlyCorrect = { ...tabBKnown, correctCount: 2, streak: 2 };
+    const tabAOnlyCorrect = {
+      ...base,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 2,
+      exposures: 2,
+      lastStudiedAt: "2026-12-10T03:00:00.000Z",
+      intervalDays: 16,
+      dueAt: "2026-12-26T00:00:00.000Z",
+    };
+    const mergedCorrect = mergeLatestWordProgress(
+      tabBOnlyCorrect,
+      tabAOnlyCorrect,
+      base
+    );
+    assertEqual(mergedCorrect.correctCount, 3);
+    assertEqual(mergedCorrect.repetitions, 3);
+    assertEqual(mergedCorrect.exposures, 3);
+    assertEqual(mergedCorrect.streak, 2);
+    assertEqual(mergedCorrect.intervalDays, 16);
+    assertEqual(mergedCorrect.lastStudiedAt, "2026-12-10T03:00:00.000Z");
+  });
+
+  runner.test("IndexedDB: saveWordProgressBatch 배치 내 중복 itemId 거부", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    try {
+      const report = parseCsvText(buildTestDayCsv(1));
+      await repo.importDeck(report.items, report.stages, {
+        mode: "replace_all",
+      });
+      const itemId = report.items[0].id;
+      const initial = {
+        ...createWordProgress(itemId),
+        correctCount: 1,
+      };
+      await repo.saveWordProgressBatch([initial]);
+      await assertRejects(
+        () =>
+          repo.saveWordProgressBatch([
+            { ...initial, correctCount: 2 },
+            { ...initial, correctCount: 3 },
+          ]),
+        RangeError
+      );
+      const stored = await repo.getWordProgress(itemId);
+      assertEqual(stored.correctCount, 1, "거부된 배치는 기존 값을 변경하지 않음");
+    } finally {
+      repo.close();
+    }
+  });
+
+  runner.test("IndexedDB: importBackupJson UTF-8 바이트/객체 크기와 진도·날짜 무결성 검증", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    try {
+      const report = parseCsvText(buildTestDayCsv(1));
+      const baseBackup = {
+        version: 1,
+        vocabularyItems: report.items,
+        stages: report.stages,
+        wordProgress: [],
+      };
+      const targetId = report.items[0].id;
+      const validProgress = createWordProgress(targetId);
+
+      // UTF-8 바이트 기준 상한 검사(문자 수는 상한 이하이지만 바이트는 초과)
+      const multibytePayload =
+        '"' + "가".repeat(Math.floor(MAX_BACKUP_JSON_BYTES / 3) + 1) + '"';
+      assertTrue(multibytePayload.length < MAX_BACKUP_JSON_BYTES);
+      await assertRejects(
+        () => repo.importBackupJson(multibytePayload),
+        RangeError
+      );
+
+      // 객체 입력도 직렬화 바이트 상한 검사
+      const oversizedObject = {
+        version: 1,
+        vocabularyItems: "가".repeat(
+          Math.floor(MAX_BACKUP_JSON_BYTES / 3) + 1
+        ),
+        stages: [],
+        wordProgress: [],
+      };
+      await assertRejects(
+        () => repo.importBackupJson(oversizedObject),
+        RangeError
+      );
+
+      // wordProgress.itemId 중복
+      await assertRejects(
+        () =>
+          repo.importBackupJson({
+            ...baseBackup,
+            wordProgress: [validProgress, { ...validProgress }],
+          }),
+        RangeError
+      );
+
+      // orphan wordProgress.itemId
+      await assertRejects(
+        () =>
+          repo.importBackupJson({
+            ...baseBackup,
+            wordProgress: [createWordProgress("missing-item-id")],
+          }),
+        RangeError
+      );
+
+      // stage.itemIds 내부 중복
+      const duplicateStage = {
+        ...report.stages[0],
+        itemIds: [
+          report.stages[0].itemIds[0],
+          report.stages[0].itemIds[0],
+        ],
+      };
+      await assertRejects(
+        () =>
+          repo.importBackupJson({
+            ...baseBackup,
+            stages: [duplicateStage],
+          }),
+        RangeError
+      );
+
+      // 해석 불가능한 날짜 문자열 차단
+      await assertRejects(
+        () =>
+          repo.importBackupJson({
+            ...baseBackup,
+            wordProgress: [
+              { ...validProgress, lastStudiedAt: "not-a-date" },
+            ],
+          }),
+        RangeError
+      );
+      await assertRejects(
+        () =>
+          repo.importBackupJson({
+            ...baseBackup,
+            wordProgress: [{ ...validProgress, dueAt: "not-a-date" }],
+          }),
+        RangeError
+      );
+
+      // null/누락 날짜는 구 백업 호환을 위해 허용
+      const summary = await repo.importBackupJson({
+        ...baseBackup,
+        wordProgress: [
+          { ...validProgress, lastStudiedAt: null, dueAt: null },
+        ],
+      });
+      assertEqual(summary.progressCount, 1);
+    } finally {
+      repo.close();
+    }
+  });
+
 }
 

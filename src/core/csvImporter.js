@@ -1,10 +1,15 @@
-import { createStageRecord, createVocabularyItem } from "../models/types.js";
+import {
+  buildVocabularyMatchKey,
+  createStageRecord,
+  createVocabularyItem,
+} from "../models/types.js";
 
 const DEFAULT_STAGE_SIZE = 10;
 const RECOMMENDED_ITEMS_PER_DAY = 30;
 export const MAX_CSV_BYTES = 5 * 1024 * 1024;
 export const MAX_CSV_ROWS = 10000;
 export const MAX_CSV_FIELD_LENGTH = 1000;
+export const SAMPLE_DECK_ITEM_COUNT = 60;
 
 /** @type {Record<string, string[]>} */
 const HEADER_ALIASES = {
@@ -551,7 +556,7 @@ export function parseCsvText(csvText, options = {}) {
       continue;
     }
 
-    const dedupKey = `${dayNumber}::${english.toLowerCase()}`;
+    const dedupKey = buildVocabularyMatchKey(dayNumber, english);
     if (seenKeys.has(dedupKey)) {
       errors.push({
         lineNumber: row.lineNumber,

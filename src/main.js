@@ -1,6 +1,9 @@
 
 import { importCsvBytes } from "./core/csvImporter.js";
-import { getPinSecurityWarning } from "./core/hiddenAuth.js";
+import {
+  getPinSecurityWarning,
+  isLocalLoopbackHostname,
+} from "./core/hiddenAuth.js";
 import { SpeechService } from "./core/speechService.js";
 import {
   buildQuizQuestions,
@@ -45,6 +48,7 @@ const syncChannel =
     : null;
 let isSyncRefreshing = false;
 let hasPendingSyncRefresh = false;
+let hasPendingForceMapRefresh = false;
 
 /** @type {{
  *   stages: import("./models/types.js").StageRecord[],
@@ -143,21 +147,41 @@ function broadcastDbChange(scope, detail = {}) {
 }
 
 /**
+ * 다른 탭의 deck/stage 변경인지 판정합니다.
+ * @param {string | undefined} scope - 변경 범위
+ * @returns {boolean} 단어장·스테이지 구성 변경 여부
+ */
+function isDeckOrStageScope(scope) {
+  return scope === "deck" || scope === "stage" || scope === "clear";
+}
+
+/**
  * 다른 탭의 DB 변경 알림 수신 시 appState를 재조회하고 현재 화면을 안전하게 동기화합니다.
+ * deck/stage 변경 시 진행 중이던 퀴즈·플래시카드·히든 메뉴가 오래된 데이터로 저장하지 않도록
+ * 안내 후 스테이지 맵으로 이동합니다.
+ * @param {Record<string, unknown>} [change] - 변경 알림 정보
  * @returns {Promise<void>}
  */
-async function handleRemoteSyncUpdate() {
+async function handleRemoteSyncUpdate(change = {}) {
   if (isSyncRefreshing) {
     hasPendingSyncRefresh = true;
+    if (isDeckOrStageScope(change?.scope)) {
+      hasPendingForceMapRefresh = true;
+    }
     return;
   }
   isSyncRefreshing = true;
+  const shouldReturnToMap =
+    isDeckOrStageScope(change?.scope) || hasPendingForceMapRefresh;
+  hasPendingForceMapRefresh = false;
   try {
     await refreshStateFromDb();
     if (activeViewName === "map") {
       showStageMap();
-    } else if (appState.stages.length === 0) {
-      showToast("다른 탭에서 단어장이 변경되어 스테이지 맵으로 이동했습니다.");
+    } else if (shouldReturnToMap || appState.stages.length === 0) {
+      showToast(
+        "다른 탭에서 단어장 또는 스테이지가 변경되어 스테이지 맵으로 이동했습니다. 최신 상태를 확인해 주세요."
+      );
       showStageMap();
     }
   } catch (error) {
@@ -166,9 +190,39 @@ async function handleRemoteSyncUpdate() {
     isSyncRefreshing = false;
     if (hasPendingSyncRefresh) {
       hasPendingSyncRefresh = false;
-      void handleRemoteSyncUpdate();
+      void handleRemoteSyncUpdate({});
     }
   }
+}
+
+/**
+ * 저장 직전 현재 화면이 바라보던 스테이지 구성이 최신 상태와 같은지 검증합니다.
+ * 다른 탭에서 단어장/스테이지가 바뀐 뒤 오래된 화면의 저장이 최신 데이터를 훼손하지 않도록 차단합니다.
+ * @param {number} stageNumber - 스테이지 번호
+ * @param {string[]} expectedItemIds - 화면을 열 당시의 단어 ID 목록
+ * @returns {import("./models/types.js").StageRecord} 최신 스테이지 레코드
+ * @throws {Error} 스테이지가 없거나 단어 구성이 달라졌을 때 발생
+ */
+function assertStageUnchanged(stageNumber, expectedItemIds) {
+  const latestStage = appState.stages.find(
+    (s) => s.stageNumber === stageNumber
+  );
+  if (!latestStage) {
+    throw new Error(
+      `Stage ${stageNumber} 정보가 다른 탭에서 변경되어 저장을 중단했습니다. 스테이지 맵에서 최신 상태를 확인해 주세요.`
+    );
+  }
+  const expectedSet = new Set(expectedItemIds);
+  const latestSet = new Set(latestStage.itemIds);
+  const changed =
+    expectedSet.size !== latestSet.size ||
+    Array.from(expectedSet).some((id) => !latestSet.has(id));
+  if (changed) {
+    throw new Error(
+      `Stage ${stageNumber} 단어 구성이 다른 탭에서 변경되어 저장을 중단했습니다. 스테이지 맵에서 최신 상태를 확인해 주세요.`
+    );
+  }
+  return latestStage;
 }
 
 /**
@@ -391,7 +445,17 @@ function openHiddenMenu(initialNotice = null) {
         }
         const buffer = await response.arrayBuffer();
         const report = importCsvBytes(buffer);
-        await repo.importDeck(report.items, report.stages, {
+        if (report.errors.length > 0) {
+          throw new Error(
+            `샘플 CSV 파싱 오류로 재설정을 중단했습니다. ${report.errors[0].lineNumber}행: ${report.errors[0].reason}`
+          );
+        }
+        if (report.items.length === 0 || report.stages.length === 0) {
+          throw new Error(
+            "샘플 CSV에서 가져올 단어와 스테이지가 없어 재설정을 중단했습니다."
+          );
+        }
+        const result = await repo.importDeck(report.items, report.stages, {
           mode: "replace_all",
         });
         await refreshStateFromDb();
@@ -399,7 +463,7 @@ function openHiddenMenu(initialNotice = null) {
         openHiddenMenu({
           section: "data",
           type: "success",
-          message: "샘플 단어장(60단어)으로 재설정되었습니다.",
+          message: `샘플 단어장(${result.totalItems}개 항목 · ${result.totalStages}개 스테이지)으로 재설정되었습니다.`,
         });
       },
       onClearAll: async () => {
@@ -479,6 +543,7 @@ function openFlashcard(stageNumber) {
       },
       {
         onRecordProgress: async (progressList) => {
+          assertStageUnchanged(stageNumber, stage.itemIds);
           const savedList = await repo.saveWordProgressBatch(progressList, {
             baseProgressMap: baseProgressSnapshot,
           });
@@ -492,6 +557,7 @@ function openFlashcard(stageNumber) {
           return savedList;
         },
         onComplete: async () => {
+          assertStageUnchanged(stageNumber, stage.itemIds);
           const updatedStage = {
             ...stage,
             itemIds: [...stage.itemIds],
@@ -519,8 +585,12 @@ function openFlashcard(stageNumber) {
  */
 async function handleQuizExitWithProgress(
   partialProgressList,
-  baseProgressMap = null
+  baseProgressMap = null,
+  staleGuard = null
 ) {
+  if (staleGuard) {
+    assertStageUnchanged(staleGuard.stageNumber, staleGuard.itemIds);
+  }
   const savedList = await repo.saveWordProgressBatch(partialProgressList, {
     baseProgressMap,
   });
@@ -584,8 +654,10 @@ function startFirstQuiz(stageNumber) {
           totalCount,
           updatedProgressList,
         }) => {
-          const latestStage =
-            appState.stages.find((s) => s.stageNumber === stageNumber) ?? stage;
+          const latestStage = assertStageUnchanged(
+            stageNumber,
+            stage.itemIds
+          );
           const outcome = evaluateFirstQuizOutcome(
             latestStage,
             correctCount,
@@ -604,7 +676,10 @@ function startFirstQuiz(stageNumber) {
           return outcome;
         },
         onExitWithProgress: (partialList) =>
-          handleQuizExitWithProgress(partialList, baseProgressSnapshot),
+          handleQuizExitWithProgress(partialList, baseProgressSnapshot, {
+            stageNumber,
+            itemIds: stage.itemIds,
+          }),
         onRetryQuiz: () => startFirstQuiz(stageNumber),
         onStartCumulativeQuiz: () => startCumulativeQuiz(stageNumber),
         onGoNextStage: (nextStageNumber) => {
@@ -708,13 +783,14 @@ function startCumulativeQuiz(stageNumber) {
           totalCount,
           updatedProgressList,
         }) => {
-          const latestStage =
-            appState.stages.find((s) => s.stageNumber === stageNumber) ?? stage;
+          const latestStage = assertStageUnchanged(
+            stageNumber,
+            stage.itemIds
+          );
           const outcome = evaluateCumulativeQuizOutcome(
             latestStage,
             correctCount,
             totalCount,
-            latestStage.bestFirstRate,
             appState.settings
           );
           await repo.saveQuizResult(
@@ -731,7 +807,10 @@ function startCumulativeQuiz(stageNumber) {
           };
         },
         onExitWithProgress: (partialList) =>
-          handleQuizExitWithProgress(partialList, baseProgressSnapshot),
+          handleQuizExitWithProgress(partialList, baseProgressSnapshot, {
+            stageNumber,
+            itemIds: stage.itemIds,
+          }),
         onRetryQuiz: () => startCumulativeQuiz(stageNumber),
         onStartCumulativeQuiz: () => startCumulativeQuiz(stageNumber),
         onGoNextStage: (nextStageNumber) => {
@@ -821,8 +900,7 @@ async function registerServiceWorker() {
 
   const isSecureContext =
     window.location.protocol === "https:" ||
-    window.location.hostname === "localhost" ||
-    window.location.hostname === "127.0.0.1";
+    isLocalLoopbackHostname(window.location.hostname);
 
   if (!isSecureContext) {
     console.info(
@@ -873,7 +951,7 @@ async function bootstrap() {
   if (syncChannel) {
     syncChannel.addEventListener("message", (event) => {
       if (event?.data?.type === "db-updated") {
-        void handleRemoteSyncUpdate();
+        void handleRemoteSyncUpdate(event.data);
       }
     });
   }

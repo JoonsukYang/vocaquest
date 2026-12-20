@@ -183,6 +183,19 @@ export function registerCsvImporterTests(runner) {
     assertEqual(res11.stages[1].itemIds.length, 5);
   });
 
+
+  runner.test("parseCsvText: 내부 공백만 다른 동일 표현 중복 차단", () => {
+    const csv = [
+      "day,type,english,korean",
+      "1,idiom,give up,포기하다",
+      "1,idiom,give  up,포기하다",
+    ].join("\n");
+    const report = parseCsvText(csv);
+    assertEqual(report.items.length < 2, true, "중복 항목은 적재 대상에서 제외");
+    assertEqual(report.stages.length, 0, "중복 오류가 있으면 스테이지를 생성하지 않음");
+    assertEqual(report.errors.length, 1);
+    assertTrue(report.errors[0].reason.includes("중복"));
+  });
   runner.test("parseCsvText: 행별 오류(잘못된 day, 잘못된 type, 빈 뜻, 중복) 보고 및 스테이지 미생성", () => {
     const brokenCsv = [
       "day,type,english,korean",

@@ -583,7 +583,7 @@ body {
 .btn-danger-outline {
   background-color: var(--bg-surface);
   border-color: #fca5a5;
-  color: var(--danger);
+  color: var(--danger-text);
   box-shadow: var(--shadow-clay-subtle);
 }
 
@@ -800,7 +800,7 @@ body {
 
 .stage-card.cleared .stage-name {
   background-color: var(--success-bg);
-  color: var(--success);
+  color: var(--success-text);
 }
 
 .stage-card.locked .stage-name {

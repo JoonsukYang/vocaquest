@@ -68,6 +68,21 @@ function hasSubtlePbkdf2(cryptoObj = globalThis.crypto) {
 }
 
 /**
+ * 로컬 루프백 호스트(localhost, 127.0.0.1, [::1]) 여부를 판정합니다.
+ * 보안 컨텍스트 판정과 Service Worker 등록 조건에서 공통으로 사용합니다.
+ * @param {string | null | undefined} hostname - location.hostname 값
+ * @returns {boolean} 로컬 루프백 호스트 여부
+ */
+export function isLocalLoopbackHostname(hostname) {
+  const normalized = String(hostname || "").toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "[::1]"
+  );
+}
+
+/**
  * 현재 실행 컨텍스트가 PIN 사용에 안전한 보안 컨텍스트(HTTPS/localhost)인지 판정합니다.
  * @param {Location | { protocol?: string, hostname?: string } | null | undefined} [locationObj] - location 객체
  * @param {boolean | undefined} [secureContextFlag] - window.isSecureContext 값
@@ -80,12 +95,7 @@ export function isSecurePinContext(
   if (locationObj && typeof locationObj === "object") {
     const protocol = String(locationObj.protocol || "").toLowerCase();
     const hostname = String(locationObj.hostname || "").toLowerCase();
-    if (
-      protocol === "https:" ||
-      hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
-      hostname === "[::1]"
-    ) {
+    if (protocol === "https:" || isLocalLoopbackHostname(hostname)) {
       return true;
     }
     if (protocol === "http:") {
@@ -474,6 +484,8 @@ export async function hashPinPbkdf2(
     return bytesToHex(new Uint8Array(derivedBits));
   }
 
+  // Web Crypto(PBKDF2)를 사용할 수 없는 비보안 HTTP 환경에서는 순수 JS 폴백을 메인 스레드에서
+  // 동기 실행합니다. 100,000회 반복 동안 UI가 잠시 멈출 수 있으며, 이 한계는 비보안 환경 전용입니다.
   return pbkdf2Sha256HexFallback(passwordBytes, saltBytes, iterations);
 }
 
@@ -525,7 +537,7 @@ export function isPinConfigured(settings) {
 /**
  * 히든 메뉴 암호가 미설정 상태일 때 최초 암호를 등록한 새 설정 객체를 반환합니다.
  * @param {import("../models/types.js").AppSettings} settings - 현재 설정
- * @param {string} newPin - 등록할 암호 (4~32자)
+ * @param {string} newPin - 등록할 암호 (6~32자)
  * @param {Crypto | null | undefined} [cryptoObj] - Crypto 객체 (기본값: globalThis.crypto)
  * @returns {Promise<import("../models/types.js").AppSettings>} 해시·솔트가 반영된 새 설정
  * @throws {Error} 이미 암호가 설정되어 있거나 암호 형식이 잘못되었을 때 발생

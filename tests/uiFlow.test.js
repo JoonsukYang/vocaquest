@@ -913,7 +913,6 @@ export function registerUiFlowTests(runner) {
         s2FirstOutcome.updatedStage,
         9,
         10,
-        s2FirstOutcome.accuracyPercent,
         settings
       );
       assertEqual(s2CumOutcome.shouldUnlockNextStage, true);
@@ -927,4 +926,241 @@ export function registerUiFlowTests(runner) {
       repo.close();
     });
   }
+  runner.test("flashcardView: 완료 저장 실패 시 오류/재시도 노출, 성공 시에만 완료 전환", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+    const unhandled = [];
+    const onUnhandled = (event) => {
+      unhandled.push(event.reason);
+      event.preventDefault();
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+
+    try {
+      const item = createVocabularyItem({
+        dayNumber: 1,
+        itemType: "word",
+        english: "alpha",
+        korean: "알파",
+      });
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: [item.id],
+        isUnlocked: true,
+      });
+
+      let completeAttempts = 0;
+      let completed = false;
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items: [item],
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+          decisionCooldownMs: 0,
+        },
+        {
+          onComplete: async () => {
+            completeAttempts += 1;
+            if (completeAttempts === 1) {
+              throw new Error("완료 저장 실패");
+            }
+            completed = true;
+          },
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      host.querySelector("#fc-flip-btn").click();
+      host.querySelector("#fc-known-btn").click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const errorBox = host.querySelector("#flashcard-save-error");
+      assertTrue(errorBox !== null && !errorBox.hidden, "오류 배너 표시");
+      assertTrue(errorBox.textContent.includes("완료 저장 실패"));
+      assertEqual(completeAttempts, 1);
+      assertEqual(completed, false);
+      assertTrue(
+        host.querySelector("#fc-start-quiz-btn") === null,
+        "저장 성공 전에는 완료 화면으로 전환되면 안 됨"
+      );
+      const retryBtn = host.querySelector("#flashcard-save-retry-btn");
+      assertTrue(retryBtn !== null, "저장 다시 시도 버튼 제공");
+
+      retryBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assertEqual(completeAttempts, 2);
+      assertEqual(completed, true);
+      assertTrue(host.querySelector("#fc-start-quiz-btn") !== null);
+      assertEqual(errorBox.hidden, true);
+      assertEqual(unhandled.length, 0, "unhandled rejection 없음");
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("flashcardView: 단건 진도 저장 실패 시 카드 유지·오류 표시 후 재시도로 진행", async () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+    const unhandled = [];
+    const onUnhandled = (event) => {
+      unhandled.push(event.reason);
+      event.preventDefault();
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+
+    try {
+      const items = [
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "alpha",
+          korean: "알파",
+        }),
+        createVocabularyItem({
+          dayNumber: 1,
+          itemType: "word",
+          english: "beta",
+          korean: "베타",
+        }),
+      ];
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: items.map((item) => item.id),
+        isUnlocked: true,
+      });
+
+      let recordedAttempts = 0;
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items,
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+          decisionCooldownMs: 0,
+        },
+        {
+          onRecordProgress: async (batch) => {
+            recordedAttempts += 1;
+            if (recordedAttempts === 1) {
+              throw new Error("진도 저장 실패");
+            }
+            return batch;
+          },
+          onComplete: async () => {},
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      host.querySelector("#fc-flip-btn").click();
+      host.querySelector("#fc-known-btn").click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      assertEqual(recordedAttempts, 1);
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "alpha",
+        "저장 실패 시 현재 카드 유지"
+      );
+      const errorBox = host.querySelector("#flashcard-save-error");
+      assertTrue(errorBox !== null && !errorBox.hidden);
+      assertTrue(errorBox.textContent.includes("진도 저장 실패"));
+
+      host.querySelector("#flashcard-save-retry-btn").click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assertEqual(recordedAttempts, 2);
+      assertEqual(
+        host.querySelector(".flashcard-english").textContent,
+        "beta",
+        "재시도 성공 후 다음 카드로 진행"
+      );
+      assertEqual(errorBox.hidden, true);
+      assertEqual(unhandled.length, 0, "unhandled rejection 없음");
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("flashcardView: 버튼 포커스 중 Space 키 기본 동작을 가로채지 않음", () => {
+    const host = createMountedTestHost();
+    let cleanup = () => {};
+    try {
+      const item = createVocabularyItem({
+        dayNumber: 1,
+        itemType: "word",
+        english: "alpha",
+        korean: "알파",
+      });
+      const stage = createStageRecord({
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: [item.id],
+        isUnlocked: true,
+      });
+      cleanup = renderFlashcardView(
+        host,
+        {
+          stage,
+          items: [item],
+          settings: createDefaultSettings(),
+          speechService: createSilentSpeechService(),
+          decisionCooldownMs: 0,
+        },
+        {
+          onComplete: async () => {},
+          onStartQuizAfterComplete: () => {},
+          onBackToMap: () => {},
+          onSpeechWarning: () => {},
+        }
+      );
+
+      const flipBtn = host.querySelector("#fc-flip-btn");
+      flipBtn.focus();
+      const buttonSpace = new KeyboardEvent("keydown", {
+        code: "Space",
+        key: " ",
+        bubbles: true,
+        cancelable: true,
+      });
+      flipBtn.dispatchEvent(buttonSpace);
+      assertEqual(buttonSpace.defaultPrevented, false);
+      assertEqual(
+        host.querySelector(".flashcard-card").classList.contains("flipped"),
+        false,
+        "버튼에 포커스가 있으면 Space로 카드가 뒤집히지 않아야 함"
+      );
+
+      const windowSpace = new KeyboardEvent("keydown", {
+        code: "Space",
+        key: " ",
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(windowSpace);
+      assertEqual(
+        host.querySelector(".flashcard-card").classList.contains("flipped"),
+        true,
+        "일반 포커스에서는 Space로 카드가 뒤집혀야 함"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
 }

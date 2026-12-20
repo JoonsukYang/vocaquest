@@ -536,6 +536,125 @@ export function registerHiddenMenuTests(runner) {
     });
   }
 
+  runner.test("hiddenMenuView: 확인창 작업 실패 시 오류 표시·재시도 가능 상태 유지 및 unhandled rejection 없음", async () => {
+    const host = createMountedHost();
+    let cleanup = () => {};
+    const unhandled = [];
+    const onUnhandled = (event) => {
+      unhandled.push(event.reason);
+      event.preventDefault();
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+    try {
+      cleanup = renderHiddenMenuView(
+        host,
+        {
+          settings: createDefaultSettings(),
+          stages: [],
+          speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+        },
+        {
+          onSaveSettings: async () => {},
+          onImportCsv: async () => ({
+            totalItems: 0,
+            totalStages: 0,
+          }),
+          onUnlockStage: async () => {},
+          onExportBackup: async () => "{}",
+          onRestoreBackup: async () => ({
+            itemCount: 0,
+            stageCount: 0,
+            progressCount: 0,
+          }),
+          onResetSample: async () => {
+            throw new Error("샘플 CSV 파싱 오류 테스트");
+          },
+          onClearAll: async () => {},
+          onBackToMap: () => {},
+        }
+      );
+
+      host.querySelector("#hidden-reset-sample-btn").click();
+      const confirmSlot = host.querySelector(".inline-confirm-box");
+      assertTrue(confirmSlot !== null && !confirmSlot.hidden);
+      const yesBtn = Array.from(confirmSlot.querySelectorAll("button")).find(
+        (btn) => btn.textContent.includes("예")
+      );
+      assertTrue(yesBtn !== undefined);
+      yesBtn.click();
+      await flushAsync();
+
+      assertEqual(confirmSlot.hidden, false, "실패 시 확인창 유지");
+      const alertEl = confirmSlot.querySelector('[role="alert"]');
+      assertTrue(alertEl !== null && !alertEl.hidden, "오류 메시지 표시");
+      assertTrue(alertEl.textContent.includes("샘플 CSV 파싱 오류 테스트"));
+      assertEqual(yesBtn.disabled, false, "재시도 가능하도록 버튼 재활성화");
+      assertEqual(unhandled.length, 0, "unhandled rejection 없음");
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+      cleanup();
+      host.remove();
+    }
+  });
+
+  runner.test("hiddenMenuView: 복원 버튼 키보드 접근 및 CSV 입력 aria-label 제공", () => {
+    const host = createMountedHost();
+    let cleanup = () => {};
+    try {
+      cleanup = renderHiddenMenuView(
+        host,
+        {
+          settings: createDefaultSettings(),
+          stages: [],
+          speechService: new SpeechService({ synth: null, UtteranceCtor: null }),
+        },
+        {
+          onSaveSettings: async () => {},
+          onImportCsv: async () => ({ totalItems: 0, totalStages: 0 }),
+          onUnlockStage: async () => {},
+          onExportBackup: async () => "{}",
+          onRestoreBackup: async () => ({
+            itemCount: 0,
+            stageCount: 0,
+            progressCount: 0,
+          }),
+          onResetSample: async () => {},
+          onClearAll: async () => {},
+          onBackToMap: () => {},
+        }
+      );
+
+      const restoreBtn = host.querySelector("#hidden-restore-json-btn");
+      assertTrue(restoreBtn !== null, "키보드 접근 가능한 복원 버튼 존재");
+      assertEqual(restoreBtn.tagName, "BUTTON");
+      const restoreInput = host.querySelector("#hidden-restore-json-input");
+      assertTrue(restoreInput !== null && restoreInput.hidden);
+      assertEqual(
+        host.querySelector("label.btn"),
+        null,
+        "숨긴 input을 감싼 label.btn 제거"
+      );
+      let triggered = 0;
+      const originalClick = restoreInput.click.bind(restoreInput);
+      restoreInput.click = () => {
+        triggered += 1;
+      };
+      restoreBtn.click();
+      restoreInput.click = originalClick;
+      assertEqual(triggered, 1, "복원 버튼 클릭 시 파일 선택 input 트리거");
+
+      const csvInput = host.querySelector("#hidden-csv-file-input");
+      assertTrue(csvInput !== null);
+      assertTrue(
+        (csvInput.getAttribute("aria-label") || "").length > 0,
+        "CSV 파일 입력에 aria-label 제공"
+      );
+    } finally {
+      cleanup();
+      host.remove();
+    }
+  });
+
   if (typeof fetch === "function") {
     runner.test("index.html: CSP 메타 태그(script-src 'self') 및 외부 themeInit.js 분리 확인", async () => {
       const htmlRes = await fetch("../index.html");
@@ -597,11 +716,145 @@ export function registerHiddenMenuTests(runner) {
             "sw.js 프로덕션 캐시 자동 갱신(SWR + no-cache) 확인"
           );
           assertTrue(
-            !swText.includes("vocaquest-shell-v"),
-            "수동 버전 캐시명 의존 제거 확인"
+            /const CACHE_NAME = "vocaquest-shell-v\d+"/.test(swText),
+            "버전별 캐시명 사용 확인"
+          );
+          assertTrue(
+            swText.includes("await caches.delete(CACHE_NAME)"),
+            "설치 실패 시 부분 캐시 정리 확인"
+          );
+          assertTrue(
+            swText.includes("filter((key) => key !== CACHE_NAME)"),
+            "활성화 시 이전 버전 캐시 삭제 확인"
+          );
+          assertTrue(
+            swText.includes('hostname === "[::1]"'),
+            "Service Worker 로컬 판정 IPv6 루프백 포함 확인"
           );
         }
       }
+    });
+
+    runner.test("Service Worker/문서/로컬 판정 일치 및 하드코딩 샘플 건수 제거 확인", async () => {
+      const [swText, readmeText, mainText, hiddenText, mapText] =
+        await Promise.all([
+          fetch("../sw.js").then((res) => res.text()),
+          fetch("../README.md").then((res) => res.text()),
+          fetch("../src/main.js").then((res) => res.text()),
+          fetch("../src/ui/hiddenMenuView.js").then((res) => res.text()),
+          fetch("../src/ui/stageMapView.js").then((res) => res.text()),
+        ]);
+
+      assertTrue(
+        swText.includes("isLocalDev") &&
+          swText.includes('hostname === "[::1]"') &&
+          swText.includes("networkFirstWithCache") &&
+          swText.includes("staleWhileRevalidateWithCache"),
+        "sw.js 네트워크 우선/SWR 분기와 IPv6 로컬 판정 확인"
+      );
+      assertTrue(
+        readmeText.includes("네트워크 우선") &&
+          readmeText.includes("Stale-While-Revalidate") &&
+          readmeText.includes("[::1]"),
+        "README가 실제 Service Worker 전략과 일치"
+      );
+      assertTrue(
+        mainText.includes("isLocalLoopbackHostname(window.location.hostname)"),
+        "main.js 로컬 보안 컨텍스트 판정 통일"
+      );
+      assertTrue(
+        mainText.includes("report.errors.length > 0") &&
+          !mainText.includes("60단어"),
+        "샘플 재설정 시 파싱 오류 확인 및 60단어 하드코딩 제거"
+      );
+      assertTrue(
+        !hiddenText.includes("60단어") && !mapText.includes("60단어"),
+        "히든 메뉴/스테이지 맵 60단어 하드코딩 제거"
+      );
+      assertTrue(
+        mainText.includes("function assertStageUnchanged(") &&
+          (mainText.match(/assertStageUnchanged\(/g) || []).length >= 6,
+        "플래시카드/퀴즈 저장 경로의 stale 스테이지 검증 연결"
+      );
+      assertTrue(
+        mainText.includes("isDeckOrStageScope(change?.scope)") &&
+          mainText.includes("스테이지 맵으로 이동했습니다"),
+        "deck/stage 원격 변경 시 안내 후 스테이지 맵 이동"
+      );
+    });
+
+    runner.test("다크 모드 텍스트 대비 WCAG AA(4.5:1) 및 적용 토큰 확인", async () => {
+      const [cssText, quizText] = await Promise.all([
+        fetch("../styles/main.css").then((res) => res.text()),
+        fetch("../src/ui/quizView.js").then((res) => res.text()),
+      ]);
+      const darkMatch = cssText.match(
+        /:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/
+      );
+      assertTrue(darkMatch !== null, "다크 모드 토큰 블록 존재");
+      const darkBlock = darkMatch[1];
+      const readHex = (token) => {
+        const m = darkBlock.match(
+          new RegExp(`${token}:\\s*(#[0-9a-fA-F]{6})`)
+        );
+        assertTrue(m !== null, `${token} 토큰 존재`);
+        return m[1];
+      };
+      const luminance = (hex) => {
+        const channels = [1, 3, 5].map((idx) => {
+          const value = parseInt(hex.slice(idx, idx + 2), 16) / 255;
+          return value <= 0.03928
+            ? value / 12.92
+            : Math.pow((value + 0.055) / 1.055, 2.4);
+        });
+        return (
+          0.2126 * channels[0] +
+          0.7152 * channels[1] +
+          0.0722 * channels[2]
+        );
+      };
+      const contrast = (fg, bg) => {
+        const l1 = luminance(fg);
+        const l2 = luminance(bg);
+        const lighter = Math.max(l1, l2);
+        const darker = Math.min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+      };
+
+      const successText = readHex("--success-text");
+      const successBg = readHex("--success-bg");
+      const dangerText = readHex("--danger-text");
+      const dangerBg = readHex("--danger-bg");
+      const surfaceBg = readHex("--bg-surface");
+      assertTrue(
+        contrast(successText, successBg) >= 4.5,
+        `다크 success-text/success-bg 대비 ${contrast(successText, successBg).toFixed(2)}`
+      );
+      assertTrue(
+        contrast(dangerText, surfaceBg) >= 4.5,
+        `다크 danger-text/bg-surface 대비 ${contrast(dangerText, surfaceBg).toFixed(2)}`
+      );
+      assertTrue(
+        contrast(dangerText, dangerBg) >= 4.5,
+        `다크 danger-text/danger-bg 대비 ${contrast(dangerText, dangerBg).toFixed(2)}`
+      );
+      assertTrue(
+        /\.btn-danger-outline\s*\{[^}]*color:\s*var\(--danger-text\)/.test(
+          cssText
+        ),
+        "btn-danger-outline 텍스트 토큰 적용"
+      );
+      assertTrue(
+        /\.stage-card\.cleared\s+\.stage-name\s*\{[^}]*color:\s*var\(--success-text\)/.test(
+          cssText
+        ),
+        "cleared stage-name 텍스트 토큰 적용"
+      );
+      assertTrue(
+        quizText.includes('inlineNotice.style.color = "var(--danger-text)"') &&
+          !quizText.includes('inlineNotice.style.color = "var(--danger)"'),
+        "퀴즈 안내문 danger-text 토큰 적용"
+      );
     });
   }
 }

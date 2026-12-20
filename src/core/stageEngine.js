@@ -151,7 +151,9 @@ export function evaluateFirstQuizOutcome(
   }
 
   const accuracyPercent = calculateAccuracyPercent(correctCount, totalCount);
-  const passed = accuracyPercent >= settings.firstQuizPassPercent;
+  // 표시/저장 정답률은 반올림하지만, 통과 판정은 실제 비율을 정확히 비교합니다.
+  const passed =
+    correctCount * 100 >= settings.firstQuizPassPercent * totalCount;
   const needsCumulativeQuiz = passed && Boolean(hasPreviousClearedStages);
   const clearsImmediately = passed && !hasPreviousClearedStages;
 
@@ -180,10 +182,10 @@ export function evaluateFirstQuizOutcome(
 
 /**
  * 누적 퀴즈 결과를 반영하여 스테이지 최종 클리어 및 다음 스테이지 해금 여부를 계산합니다.
+ * 별점 계산의 1차 퀴즈 기준은 스테이지에 저장된 최고 정답률(`stage.bestFirstRate`)을 사용합니다.
  * @param {import("../models/types.js").StageRecord} stage - 현재 스테이지
  * @param {number} correctCount - 누적 퀴즈 정답 수
  * @param {number} totalCount - 누적 퀴즈 전체 문항 수
- * @param {number} firstRateForRun - 이번 플레이(또는 최고) 1차 퀴즈 정답률
  * @param {import("../models/types.js").AppSettings} settings - 앱 설정
  * @returns {{
  *   updatedStage: import("../models/types.js").StageRecord,
@@ -196,7 +198,6 @@ export function evaluateCumulativeQuizOutcome(
   stage,
   correctCount,
   totalCount,
-  firstRateForRun,
   settings
 ) {
   if (!stage || typeof stage !== "object") {
@@ -210,9 +211,8 @@ export function evaluateCumulativeQuizOutcome(
   const wrongCount = totalCount - correctCount;
   const passed =
     wrongCount <= resolveCumulativeAllowedWrongCount(settings, totalCount);
-  const effectiveFirstRate = Math.max(stage.bestFirstRate, firstRateForRun);
   const earnedStars = passed
-    ? calculateStars(effectiveFirstRate, accuracyPercent, true)
+    ? calculateStars(stage.bestFirstRate, accuracyPercent, true)
     : 0;
 
   /** @type {import("../models/types.js").StageRecord} */
@@ -352,7 +352,7 @@ export function pickCumulativeItems(
     return picked;
   };
 
-  // 복습 기한이 지난 단어를 우선 출제하고, 부족하면 기한이 가장 가까운 단어부터 보충합니다.
+  // 복습 기한이 지난 단어를 우선 출제하고, 부족하면 future 후보에서 오답 가중치 랜덤으로 보충합니다.
   const dueCandidates = candidates.filter((c) => c.dueMs <= nowMs);
   /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} */
   let selectedCandidates;
@@ -360,12 +360,10 @@ export function pickCumulativeItems(
   if (dueCandidates.length >= pickCount) {
     selectedCandidates = weightedSample(dueCandidates, pickCount);
   } else {
-    const futureCandidates = candidates
-      .filter((c) => c.dueMs > nowMs)
-      .sort((a, b) => a.dueMs - b.dueMs);
+    const futureCandidates = candidates.filter((c) => c.dueMs > nowMs);
     selectedCandidates = [
       ...dueCandidates,
-      ...futureCandidates.slice(0, pickCount - dueCandidates.length),
+      ...weightedSample(futureCandidates, pickCount - dueCandidates.length),
     ];
   }
 
@@ -446,8 +444,9 @@ export function buildTypingHint(expectedEnglish, hintLevel = 1) {
   let totalLetters = 0;
 
   const maskedTokens = tokens.map((token) => {
-    totalLetters += token.length;
-    if (token.length <= 1) {
+    const charCount = Array.from(token).length;
+    totalLetters += charCount;
+    if (charCount <= 1) {
       return "_";
     }
 
@@ -470,7 +469,7 @@ export function buildTypingHint(expectedEnglish, hintLevel = 1) {
       return consonantChars.join(" ");
     }
 
-    const revealCount = Math.max(1, Math.ceil(token.length / 2));
+    const revealCount = Math.max(1, Math.ceil(charCount / 2));
 
     const chars = Array.from(token).map((ch, idx) => {
       if (idx < revealCount || ch === "-" || ch === "'") {
@@ -733,7 +732,20 @@ export function gradeKoreanAnswer(userInput, expectedKorean) {
     throw new TypeError("expectedKorean은 비어 있지 않은 문자열이어야 합니다.");
   }
 
-  const inputVariants = buildKoreanVariantsForSegment(userInput);
+  // 사용자가 복수 뜻을 구분자와 함께 입력한 경우에도 각 뜻을 분리해 채점합니다.
+  const inputSegments = userInput
+    .split(/[;,\/]/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  /** @type {string[]} */
+  const inputVariants = [];
+  for (const segment of inputSegments) {
+    for (const variant of buildKoreanVariantsForSegment(segment)) {
+      if (!inputVariants.includes(variant)) {
+        inputVariants.push(variant);
+      }
+    }
+  }
   const normalizedInput = inputVariants[0] ?? "";
   const acceptedAnswers = buildAcceptedKoreanVariants(expectedKorean);
 

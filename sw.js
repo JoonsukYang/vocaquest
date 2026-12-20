@@ -1,4 +1,4 @@
-const CACHE_NAME = "vocaquest-shell";
+const CACHE_NAME = "vocaquest-shell-v2";
 
 const CORE_SHELL_ASSETS = [
   "./",
@@ -30,9 +30,10 @@ const OPTIONAL_PNG_ICONS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then(async (cache) => {
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      try {
+        // 필수 자산을 모두 받은 뒤에만 새 버전 캐시를 유지합니다. 중간 실패 시 부분 캐시를 삭제합니다.
         await Promise.all(
           CORE_SHELL_ASSETS.map(async (url) => {
             const response = await fetch(new Request(url, { cache: "no-cache" }));
@@ -60,8 +61,12 @@ self.addEventListener("install", (event) => {
             );
           }
         });
-      })
-      .then(() => self.skipWaiting())
+      } catch (error) {
+        await caches.delete(CACHE_NAME);
+        throw error;
+      }
+      await self.skipWaiting();
+    })()
   );
 });
 
@@ -181,7 +186,8 @@ self.addEventListener("fetch", (event) => {
 
   const isLocalDev =
     self.location.hostname === "localhost" ||
-    self.location.hostname === "127.0.0.1";
+    self.location.hostname === "127.0.0.1" ||
+    self.location.hostname === "[::1]";
 
   if (isLocalDev || request.mode === "navigate") {
     event.respondWith(networkFirstWithCache(request));

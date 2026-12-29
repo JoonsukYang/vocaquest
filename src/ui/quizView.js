@@ -364,7 +364,8 @@ export function renderQuizView(container, params, handlers) {
         question.itemId,
         isCorrect,
         undefined,
-        settings
+        settings,
+        { usedHint: hintLevel > 0, selfApproved: false }
       );
       workingProgress.set(question.itemId, updated);
 
@@ -459,7 +460,8 @@ export function renderQuizView(container, params, handlers) {
             question.itemId,
             true,
             undefined,
-            settings
+            settings,
+            { usedHint: hintLevel > 0, selfApproved: true }
           );
           workingProgress.set(question.itemId, correctedProgress);
 

@@ -266,6 +266,62 @@ function validateWordProgress(raw) {
     throw new TypeError("wordProgress.isMastered는 boolean이어야 합니다.");
   }
 
+  // FSRS 필드도 구 기록·구 백업에 없을 수 있으므로 미초기화 기본값으로 보완합니다.
+  const fsrsDifficulty =
+    p.fsrsDifficulty === undefined ? null : p.fsrsDifficulty;
+  if (
+    fsrsDifficulty !== null &&
+    (typeof fsrsDifficulty !== "number" ||
+      !Number.isFinite(fsrsDifficulty) ||
+      fsrsDifficulty < 1 ||
+      fsrsDifficulty > 10)
+  ) {
+    throw new RangeError(
+      "wordProgress.fsrsDifficulty는 1~10 사이의 숫자 또는 null이어야 합니다."
+    );
+  }
+  const fsrsStability = p.fsrsStability === undefined ? null : p.fsrsStability;
+  if (
+    fsrsStability !== null &&
+    (typeof fsrsStability !== "number" ||
+      !Number.isFinite(fsrsStability) ||
+      fsrsStability <= 0)
+  ) {
+    throw new RangeError(
+      "wordProgress.fsrsStability는 0보다 큰 숫자 또는 null이어야 합니다."
+    );
+  }
+  const fsrsLapses = p.fsrsLapses === undefined ? 0 : p.fsrsLapses;
+  if (!Number.isInteger(fsrsLapses) || fsrsLapses < 0) {
+    throw new RangeError("wordProgress.fsrsLapses는 0 이상의 정수여야 합니다.");
+  }
+  const fsrsState = p.fsrsState === undefined ? "new" : p.fsrsState;
+  if (
+    fsrsState !== "new" &&
+    fsrsState !== "learning" &&
+    fsrsState !== "review" &&
+    fsrsState !== "relearning"
+  ) {
+    throw new TypeError(
+      'wordProgress.fsrsState는 "new", "learning", "review", "relearning" 중 하나여야 합니다.'
+    );
+  }
+  const fsrsLastReviewAt =
+    p.fsrsLastReviewAt === undefined ? null : p.fsrsLastReviewAt;
+  if (fsrsLastReviewAt !== null && typeof fsrsLastReviewAt !== "string") {
+    throw new TypeError(
+      "wordProgress.fsrsLastReviewAt는 문자열 또는 null이어야 합니다."
+    );
+  }
+  if (
+    typeof fsrsLastReviewAt === "string" &&
+    !Number.isFinite(Date.parse(fsrsLastReviewAt))
+  ) {
+    throw new RangeError(
+      "wordProgress.fsrsLastReviewAt는 해석 가능한 날짜 문자열이어야 합니다."
+    );
+  }
+
   return {
     itemId: p.itemId,
     wrongCount: p.wrongCount,
@@ -277,6 +333,11 @@ function validateWordProgress(raw) {
     intervalDays,
     dueAt,
     isMastered,
+    fsrsDifficulty,
+    fsrsStability,
+    fsrsLapses,
+    fsrsState,
+    fsrsLastReviewAt,
   };
 }
 
@@ -399,21 +460,52 @@ export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null)
     Number.isFinite(dbMs) && (!Number.isFinite(inMs) || dbMs > inMs);
   const latestSource = dbIsNewer ? dbValid : incomingValid;
 
-  const pickSrsFrom = (source) => ({
+  const dbFsrsMs = parseTime(dbValid.fsrsLastReviewAt);
+  const inFsrsMs = parseTime(incomingValid.fsrsLastReviewAt);
+  let latestReviewSource = latestSource;
+  if (
+    Number.isFinite(dbFsrsMs) &&
+    (!Number.isFinite(inFsrsMs) || dbFsrsMs > inFsrsMs)
+  ) {
+    latestReviewSource = dbValid;
+  } else if (Number.isFinite(inFsrsMs)) {
+    latestReviewSource = incomingValid;
+  }
+
+  const pickReviewSrsFrom = (source) => ({
     streak: source.streak,
-    lastStudiedAt: source.lastStudiedAt,
+    lastStudiedAt: latestSource.lastStudiedAt,
     intervalDays: source.intervalDays,
     dueAt: source.dueAt,
     isMastered: source.isMastered,
+  });
+  const pickFsrsFrom = (source) => ({
+    fsrsDifficulty: source.fsrsDifficulty,
+    fsrsStability: source.fsrsStability,
+    fsrsState: source.fsrsState,
+    fsrsLastReviewAt: source.fsrsLastReviewAt,
   });
 
   if (baseSnapshot) {
     const baseValid = validateWordProgress(baseSnapshot);
     const baseMs = parseTime(baseValid.lastStudiedAt);
+    const isUnseededLegacy = (record) =>
+      record.fsrsStability === null &&
+      record.fsrsDifficulty === null &&
+      record.fsrsLapses === 0;
+    const getEffectiveLapses = (record) =>
+      isUnseededLegacy(record) ? record.wrongCount : record.fsrsLapses;
+
     const dWrong = Math.max(0, incomingValid.wrongCount - baseValid.wrongCount);
     const dCorrect = Math.max(0, incomingValid.correctCount - baseValid.correctCount);
     const dRep = Math.max(0, incomingValid.repetitions - baseValid.repetitions);
     const dExp = Math.max(0, incomingValid.exposures - baseValid.exposures);
+    const baseEffectiveLapses = getEffectiveLapses(baseValid);
+    const dbEffectiveLapses = getEffectiveLapses(dbValid);
+    const incomingEffectiveLapses = getEffectiveLapses(incomingValid);
+    const dLapses = Math.max(0, incomingEffectiveLapses - baseEffectiveLapses);
+    const anyFsrsLapseTracking =
+      !isUnseededLegacy(dbValid) || !isUnseededLegacy(incomingValid);
 
     const dbWrongDelta = Math.max(0, dbValid.wrongCount - baseValid.wrongCount);
     const dbChanged =
@@ -422,12 +514,14 @@ export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null)
       dbValid.wrongCount !== baseValid.wrongCount ||
       dbValid.correctCount !== baseValid.correctCount ||
       dbValid.repetitions !== baseValid.repetitions ||
-      dbValid.exposures !== baseValid.exposures;
+      dbValid.exposures !== baseValid.exposures ||
+      dbEffectiveLapses !== baseEffectiveLapses;
     const incomingChanged =
       dWrong > 0 ||
       dCorrect > 0 ||
       dRep > 0 ||
       dExp > 0 ||
+      dLapses > 0 ||
       (Number.isFinite(inMs) &&
         (!Number.isFinite(baseMs) || inMs > baseMs));
 
@@ -444,6 +538,7 @@ export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null)
       correctCount: dbValid.correctCount + dCorrect,
       repetitions: dbValid.repetitions + dRep,
       exposures: dbValid.exposures + dExp,
+      fsrsLapses: anyFsrsLapseTracking ? dbEffectiveLapses + dLapses : 0,
     };
 
     if (dWrong > 0 || dbWrongDelta > 0) {
@@ -457,6 +552,39 @@ export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null)
       } else if (Number.isFinite(inDueMs)) {
         dueAt = incomingValid.dueAt;
       }
+
+      // 동시 오답 충돌 시 FSRS 상태는 보수적으로 병합합니다.
+      // 안정성은 더 작게, 난이도는 더 크게, 다음 기한은 더 이르게 취합니다.
+      const stabilityCandidates = [
+        dbValid.fsrsStability,
+        incomingValid.fsrsStability,
+      ].filter((value) => typeof value === "number" && Number.isFinite(value));
+      const difficultyCandidates = [
+        dbValid.fsrsDifficulty,
+        incomingValid.fsrsDifficulty,
+      ].filter((value) => typeof value === "number" && Number.isFinite(value));
+      const fsrsStability = stabilityCandidates.length
+        ? Math.min(...stabilityCandidates)
+        : null;
+      const fsrsDifficulty = difficultyCandidates.length
+        ? Math.max(...difficultyCandidates)
+        : null;
+
+      let conservativeFsrsSource = latestReviewSource;
+      if (
+        typeof dbValid.fsrsStability === "number" &&
+        typeof incomingValid.fsrsStability === "number"
+      ) {
+        conservativeFsrsSource =
+          incomingValid.fsrsStability <= dbValid.fsrsStability
+            ? incomingValid
+            : dbValid;
+      } else if (typeof dbValid.fsrsStability === "number") {
+        conservativeFsrsSource = dbValid;
+      } else if (typeof incomingValid.fsrsStability === "number") {
+        conservativeFsrsSource = incomingValid;
+      }
+
       return {
         ...mergedCounts,
         streak: 0,
@@ -464,12 +592,17 @@ export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null)
         intervalDays: 0,
         dueAt,
         isMastered: false,
+        fsrsDifficulty,
+        fsrsStability,
+        fsrsState: conservativeFsrsSource.fsrsState,
+        fsrsLastReviewAt: latestReviewSource.fsrsLastReviewAt,
       };
     }
 
     return {
       ...mergedCounts,
-      ...pickSrsFrom(latestSource),
+      ...pickReviewSrsFrom(latestReviewSource),
+      ...pickFsrsFrom(latestReviewSource),
     };
   }
 
@@ -479,7 +612,9 @@ export function mergeLatestWordProgress(latestDb, incoming, baseSnapshot = null)
     correctCount: Math.max(dbValid.correctCount, incomingValid.correctCount),
     repetitions: Math.max(dbValid.repetitions, incomingValid.repetitions),
     exposures: Math.max(dbValid.exposures, incomingValid.exposures),
-    ...pickSrsFrom(latestSource),
+    fsrsLapses: Math.max(dbValid.fsrsLapses, incomingValid.fsrsLapses),
+    ...pickReviewSrsFrom(latestReviewSource),
+    ...pickFsrsFrom(latestReviewSource),
   };
 }
 
@@ -544,6 +679,77 @@ function getStageStaleReason(existingStage, incomingStage) {
 }
 
 /**
+ * IndexedDB 오류 객체가 상위 버전 DB 충돌(VersionError)인지 판별합니다.
+ * @param {DOMException | Error | null | undefined} error - IndexedDB 요청 오류
+ * @returns {boolean} VersionError 여부
+ */
+function isVersionError(error) {
+  if (!error) {
+    return false;
+  }
+  return (
+    error.name === "VersionError" ||
+    /less than the existing version/i.test(error.message ?? "")
+  );
+}
+
+/**
+ * 기존 데이터를 삭제하지 않고 누락된 objectStore와 인덱스만 생성합니다.
+ * @param {IDBDatabase} db - 업그레이드 중인 IDBDatabase
+ * @param {IDBTransaction} tx - versionchange 트랜잭션
+ * @returns {void}
+ */
+function ensureDbSchema(db, tx) {
+  const vocabStore = db.objectStoreNames.contains(STORES.VOCABULARY)
+    ? tx.objectStore(STORES.VOCABULARY)
+    : db.createObjectStore(STORES.VOCABULARY, { keyPath: "id" });
+  if (!vocabStore.indexNames.contains("by_day")) {
+    vocabStore.createIndex("by_day", "dayNumber", { unique: false });
+  }
+
+  const stageStore = db.objectStoreNames.contains(STORES.STAGES)
+    ? tx.objectStore(STORES.STAGES)
+    : db.createObjectStore(STORES.STAGES, { keyPath: "stageNumber" });
+  if (!stageStore.indexNames.contains("by_day")) {
+    stageStore.createIndex("by_day", "dayNumber", { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
+    db.createObjectStore(STORES.PROGRESS, { keyPath: "itemId" });
+  }
+
+  if (!db.objectStoreNames.contains(STORES.SETTINGS)) {
+    db.createObjectStore(STORES.SETTINGS, { keyPath: "id" });
+  }
+}
+
+/**
+ * 열린 DB에 앱이 사용하는 필수 objectStore와 보조 인덱스가 모두 있는지 확인합니다.
+ * @param {IDBDatabase} db - 열린 IDBDatabase
+ * @returns {boolean} 필수 스키마 충족 여부
+ */
+function hasRequiredSchema(db) {
+  const requiredStores = [
+    STORES.VOCABULARY,
+    STORES.STAGES,
+    STORES.PROGRESS,
+    STORES.SETTINGS,
+  ];
+  if (requiredStores.some((name) => !db.objectStoreNames.contains(name))) {
+    return false;
+  }
+
+  const tx = db.transaction([STORES.VOCABULARY, STORES.STAGES], "readonly");
+  const hasVocabIndex = tx
+    .objectStore(STORES.VOCABULARY)
+    .indexNames.contains("by_day");
+  const hasStageIndex = tx
+    .objectStore(STORES.STAGES)
+    .indexNames.contains("by_day");
+  return hasVocabIndex && hasStageIndex;
+}
+
+/**
  * IndexedDB 기반 영속성 저장소 클래스입니다.
  */
 export class VocaRepository {
@@ -562,73 +768,102 @@ export class VocaRepository {
 
   /**
    * IndexedDB 연결을 열고 필요한 스키마를 초기화합니다.
+   * 기존 DB가 DB_VERSION보다 높은 버전(예: v2)인 경우 VersionError로 실패하지 않고
+   * 현재 버전 그대로 열어 기존 학습 데이터를 보존하며, 필수 스토어·인덱스가 누락된 경우에만
+   * 현재 버전 + 1로 비파괴 업그레이드합니다.
    * @returns {Promise<IDBDatabase>} 열린 IDBDatabase 인스턴스
    * @throws {Error} IndexedDB를 사용할 수 없거나 열기 실패 시 발생
    */
-  open() {
+  async open() {
     if (this.db) {
-      return Promise.resolve(this.db);
+      return this.db;
     }
     if (typeof indexedDB === "undefined") {
-      return Promise.reject(
-        new Error("이 환경은 IndexedDB를 지원하지 않습니다.")
-      );
+      throw new Error("이 환경은 IndexedDB를 지원하지 않습니다.");
     }
 
-    return new Promise((resolve, reject) => {
-      const request = indexedDB.open(this.dbName, DB_VERSION);
+    /**
+     * 지정 버전(미지정 시 현재 저장된 버전)으로 DB를 엽니다.
+     * @param {number | undefined} version - 요청 버전
+     * @returns {Promise<IDBDatabase>} 열린 IDBDatabase
+     */
+    const openRaw = (version) =>
+      new Promise((resolve, reject) => {
+        const request =
+          version === undefined
+            ? indexedDB.open(this.dbName)
+            : indexedDB.open(this.dbName, version);
 
-      request.onupgradeneeded = () => {
-        const db = request.result;
-
-        if (!db.objectStoreNames.contains(STORES.VOCABULARY)) {
-          const vocabStore = db.createObjectStore(STORES.VOCABULARY, {
-            keyPath: "id",
-          });
-          vocabStore.createIndex("by_day", "dayNumber", { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains(STORES.STAGES)) {
-          const stageStore = db.createObjectStore(STORES.STAGES, {
-            keyPath: "stageNumber",
-          });
-          stageStore.createIndex("by_day", "dayNumber", { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains(STORES.PROGRESS)) {
-          db.createObjectStore(STORES.PROGRESS, { keyPath: "itemId" });
-        }
-
-        if (!db.objectStoreNames.contains(STORES.SETTINGS)) {
-          db.createObjectStore(STORES.SETTINGS, { keyPath: "id" });
-        }
-      };
-
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          if (this.db === db) {
-            this.db = null;
-          }
+        request.onupgradeneeded = () => {
+          ensureDbSchema(request.result, request.transaction);
         };
-        this.db = db;
-        resolve(db);
-      };
 
-      request.onerror = () => {
-        const reason = request.error?.message ?? "DB 열기 실패";
-        reject(new Error(`IndexedDB(${this.dbName}) 열기 실패: ${reason}`));
-      };
+        request.onsuccess = () => {
+          resolve(request.result);
+        };
 
-      request.onblocked = () => {
-        reject(
-          new Error(
-            `IndexedDB(${this.dbName}) 업그레이드가 다른 열린 탭에 의해 차단되었습니다.`
-          )
-        );
+        request.onerror = () => {
+          reject(request.error ?? new Error("DB 열기 실패"));
+        };
+
+        request.onblocked = () => {
+          reject(
+            new Error(
+              `IndexedDB(${this.dbName}) 업그레이드가 다른 열린 탭에 의해 차단되었습니다.`
+            )
+          );
+        };
+      });
+
+    /**
+     * 최종 연결에 버전 변경 리스너를 등록하고 저장소 인스턴스에 보관합니다.
+     * @param {IDBDatabase} db - 최종 DB 연결
+     * @returns {IDBDatabase} 등록된 DB 연결
+     */
+    const attachConnection = (db) => {
+      db.onversionchange = () => {
+        db.close();
+        if (this.db === db) {
+          this.db = null;
+        }
       };
-    });
+      this.db = db;
+      return db;
+    };
+
+    try {
+      const db = await openRaw(DB_VERSION);
+      return attachConnection(db);
+    } catch (error) {
+      if (!isVersionError(error)) {
+        const reason = error?.message ?? "DB 열기 실패";
+        throw new Error(`IndexedDB(${this.dbName}) 열기 실패: ${reason}`);
+      }
+
+      // 상위 버전 DB는 데이터 삭제 없이 현재 버전 그대로 열어 보존합니다.
+      /** @type {IDBDatabase} */
+      let existingDb;
+      try {
+        existingDb = await openRaw(undefined);
+      } catch (fallbackError) {
+        const reason = fallbackError?.message ?? "DB 열기 실패";
+        throw new Error(`IndexedDB(${this.dbName}) 열기 실패: ${reason}`);
+      }
+
+      if (hasRequiredSchema(existingDb)) {
+        return attachConnection(existingDb);
+      }
+
+      const nextVersion = existingDb.version + 1;
+      existingDb.close();
+      try {
+        const upgradedDb = await openRaw(nextVersion);
+        return attachConnection(upgradedDb);
+      } catch (upgradeError) {
+        const reason = upgradeError?.message ?? "DB 업그레이드 실패";
+        throw new Error(`IndexedDB(${this.dbName}) 열기 실패: ${reason}`);
+      }
+    }
   }
 
   /**

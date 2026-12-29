@@ -292,6 +292,11 @@ export function registerDbTests(runner) {
       intervalDays: 0,
       dueAt: null,
       isMastered: false,
+      fsrsDifficulty: null,
+      fsrsStability: null,
+      fsrsLapses: 0,
+      fsrsState: "new",
+      fsrsLastReviewAt: null,
     });
     assertEqual(restoredSettings.firstQuizPassPercent, 75);
 
@@ -340,12 +345,117 @@ export function registerDbTests(runner) {
     assertEqual(progress.intervalDays, 0);
     assertEqual(progress.dueAt, null);
     assertEqual(progress.isMastered, false);
+    assertEqual(progress.fsrsDifficulty, null);
+    assertEqual(progress.fsrsStability, null);
+    assertEqual(progress.fsrsLapses, 0);
+    assertEqual(progress.fsrsState, "new");
+    assertEqual(progress.fsrsLastReviewAt, null);
 
     const settings = await repo.getSettings();
     assertEqual(settings.srsGraduationIntervalDays, 35);
     assertEqual(settings.flashcardRecordMode, "exposure");
 
     repo.close();
+  });
+
+  runner.test("IndexedDB: FSRS 필드 저장·백업 왕복 및 구 백업/잘못된 FSRS 값 검증", async () => {
+    await deleteIndexedDb(TEST_DB_NAME);
+    const repo = new VocaRepository(TEST_DB_NAME);
+    try {
+      const report = parseCsvText(buildTestDayCsv(1));
+      await repo.importDeck(report.items, report.stages, {
+        mode: "replace_all",
+      });
+      const fsrsItemId = report.items[0].id;
+      const fsrsProgress = {
+        ...createWordProgress(fsrsItemId),
+        correctCount: 2,
+        repetitions: 2,
+        exposures: 2,
+        intervalDays: 12,
+        dueAt: "2026-01-13T00:00:00.000Z",
+        lastStudiedAt: "2026-01-01T00:00:00.000Z",
+        fsrsDifficulty: 5.5,
+        fsrsStability: 12.5,
+        fsrsLapses: 1,
+        fsrsState: "relearning",
+        fsrsLastReviewAt: "2026-01-01T00:00:00.000Z",
+      };
+      await repo.saveWordProgressBatch([fsrsProgress]);
+      const stored = await repo.getWordProgress(fsrsItemId);
+      assertEqual(stored.fsrsDifficulty, 5.5);
+      assertEqual(stored.fsrsStability, 12.5);
+      assertEqual(stored.fsrsLapses, 1);
+      assertEqual(stored.fsrsState, "relearning");
+      assertEqual(stored.fsrsLastReviewAt, "2026-01-01T00:00:00.000Z");
+
+      const exported = JSON.parse(await repo.exportBackupJson());
+      const exportedProgress = exported.wordProgress.find(
+        (p) => p.itemId === fsrsItemId
+      );
+      assertEqual(exportedProgress.fsrsDifficulty, 5.5);
+      assertEqual(exportedProgress.fsrsStability, 12.5);
+      assertEqual(exportedProgress.fsrsLapses, 1);
+      assertEqual(exportedProgress.fsrsState, "relearning");
+      assertEqual(exportedProgress.fsrsLastReviewAt, "2026-01-01T00:00:00.000Z");
+
+      // 구 버전 백업: FSRS 필드가 전혀 없어도 기본값으로 보완되어 복원됩니다.
+      const legacyProgress = {
+        itemId: report.items[1].id,
+        wrongCount: 2,
+        correctCount: 3,
+        streak: 1,
+        lastStudiedAt: "2026-01-01T00:00:00.000Z",
+        repetitions: 5,
+        exposures: 6,
+        intervalDays: 7,
+        dueAt: "2026-01-08T00:00:00.000Z",
+        isMastered: false,
+      };
+      await repo.importBackupJson({
+        version: 1,
+        vocabularyItems: report.items,
+        stages: report.stages,
+        wordProgress: [legacyProgress],
+      });
+      const restoredLegacy = await repo.getWordProgress(report.items[1].id);
+      assertEqual(restoredLegacy.wrongCount, 2);
+      assertEqual(restoredLegacy.intervalDays, 7);
+      assertEqual(restoredLegacy.fsrsDifficulty, null);
+      assertEqual(restoredLegacy.fsrsStability, null);
+      assertEqual(restoredLegacy.fsrsLapses, 0);
+      assertEqual(restoredLegacy.fsrsState, "new");
+      assertEqual(restoredLegacy.fsrsLastReviewAt, null);
+
+      const baseBackup = {
+        version: 1,
+        vocabularyItems: report.items,
+        stages: report.stages,
+        wordProgress: [],
+      };
+      const invalidOverrides = [
+        { fsrsDifficulty: 0 },
+        { fsrsDifficulty: 11 },
+        { fsrsStability: 0 },
+        { fsrsStability: -1 },
+        { fsrsLapses: -1 },
+        { fsrsLapses: 1.5 },
+        { fsrsState: "unknown" },
+        { fsrsLastReviewAt: "not-a-date" },
+      ];
+      for (const override of invalidOverrides) {
+        await assertRejects(
+          () =>
+            repo.importBackupJson({
+              ...baseBackup,
+              wordProgress: [{ ...createWordProgress(fsrsItemId), ...override }],
+            }),
+          Error
+        );
+      }
+    } finally {
+      repo.close();
+    }
   });
 
   runner.test("requestPersistentStorage: 지원 여부 및 상태 객체 정상 반환", async () => {
@@ -867,6 +977,264 @@ export function registerDbTests(runner) {
     assertEqual(mergedCorrect.lastStudiedAt, "2026-12-10T03:00:00.000Z");
   });
 
+  runner.test("mergeLatestWordProgress: FSRS 상태(lapses·보수적 S/D·state·최신 시각) 병합", () => {
+    const base = {
+      ...createWordProgress("word-fsrs"),
+      correctCount: 1,
+      wrongCount: 0,
+      streak: 1,
+      repetitions: 1,
+      exposures: 1,
+      intervalDays: 10,
+      dueAt: "2026-12-20T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T00:00:00.000Z",
+      isMastered: false,
+      fsrsDifficulty: 5,
+      fsrsStability: 10,
+      fsrsLapses: 0,
+      fsrsState: "review",
+      fsrsLastReviewAt: "2026-12-10T00:00:00.000Z",
+    };
+    const tabBKnown = {
+      ...base,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 14,
+      dueAt: "2026-12-24T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T01:00:00.000Z",
+      fsrsDifficulty: 4.5,
+      fsrsStability: 18,
+      fsrsLapses: 0,
+      fsrsState: "review",
+      fsrsLastReviewAt: "2026-12-10T01:00:00.000Z",
+    };
+    const tabAWrong = {
+      ...base,
+      wrongCount: 1,
+      streak: 0,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 0,
+      dueAt: "2026-12-11T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T02:00:00.000Z",
+      fsrsDifficulty: 7.5,
+      fsrsStability: 3,
+      fsrsLapses: 1,
+      fsrsState: "relearning",
+      fsrsLastReviewAt: "2026-12-10T02:00:00.000Z",
+    };
+
+    const merged = mergeLatestWordProgress(tabBKnown, tabAWrong, base);
+    assertEqual(merged.correctCount, 2);
+    assertEqual(merged.wrongCount, 1);
+    assertEqual(merged.fsrsLapses, 1);
+    assertEqual(merged.fsrsStability, 3, "동시 오답 시 더 작은 안정성 사용");
+    assertEqual(merged.fsrsDifficulty, 7.5, "동시 오답 시 더 큰 난이도 사용");
+    assertEqual(merged.fsrsState, "relearning", "보수적 FSRS 상태 선택");
+    assertEqual(merged.fsrsLastReviewAt, "2026-12-10T02:00:00.000Z");
+    assertEqual(merged.dueAt, "2026-12-11T00:00:00.000Z");
+    assertEqual(merged.intervalDays, 0);
+    assertEqual(merged.isMastered, false);
+
+    // 양쪽 모두 오답이면 lapses 증가분을 합산합니다.
+    const tabAAlsoWrong = {
+      ...tabAWrong,
+      lastStudiedAt: "2026-12-10T03:00:00.000Z",
+      dueAt: "2026-12-11T01:00:00.000Z",
+      fsrsDifficulty: 8,
+      fsrsStability: 2,
+      fsrsLastReviewAt: "2026-12-10T03:00:00.000Z",
+    };
+    const mergedBothWrong = mergeLatestWordProgress(
+      tabAWrong,
+      tabAAlsoWrong,
+      base
+    );
+    assertEqual(mergedBothWrong.wrongCount, 2);
+    assertEqual(mergedBothWrong.fsrsLapses, 2, "양쪽 오답 lapses 증가분 합산");
+    assertEqual(mergedBothWrong.fsrsStability, 2);
+    assertEqual(mergedBothWrong.fsrsDifficulty, 8);
+    assertEqual(mergedBothWrong.fsrsState, "relearning");
+    assertEqual(
+      mergedBothWrong.fsrsLastReviewAt,
+      "2026-12-10T03:00:00.000Z"
+    );
+    assertEqual(
+      mergedBothWrong.dueAt,
+      "2026-12-11T00:00:00.000Z",
+      "더 이른 기한 사용"
+    );
+
+    // 정답만 증가하면 최신 fsrsLastReviewAt 쪽 FSRS 상태를 채택합니다.
+    const tabCLaterCorrect = {
+      ...base,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 20,
+      dueAt: "2026-12-30T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T05:00:00.000Z",
+      fsrsDifficulty: 4,
+      fsrsStability: 25,
+      fsrsLapses: 0,
+      fsrsState: "review",
+      fsrsLastReviewAt: "2026-12-10T05:00:00.000Z",
+    };
+    const mergedCorrect = mergeLatestWordProgress(
+      tabBKnown,
+      tabCLaterCorrect,
+      base
+    );
+    assertEqual(mergedCorrect.correctCount, 3);
+    assertEqual(mergedCorrect.fsrsStability, 25);
+    assertEqual(mergedCorrect.fsrsDifficulty, 4);
+    assertEqual(mergedCorrect.fsrsLastReviewAt, "2026-12-10T05:00:00.000Z");
+
+    // 한 탭의 플래시카드 노출(lastStudiedAt만 최신)과 다른 탭의 퀴즈(fsrsLastReviewAt 최신) 병합 시
+    // 복습 상태 필드는 모두 최신 FSRS 복습 쪽을 따르고 lastStudiedAt만 최신 시각을 유지합니다.
+    const quizBase = {
+      ...base,
+      dueAt: "2026-12-20T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T00:00:00.000Z",
+      fsrsLastReviewAt: "2026-12-10T00:00:00.000Z",
+    };
+    const tabBExposure = {
+      ...quizBase,
+      exposures: 2,
+      lastStudiedAt: "2026-12-20T03:00:00.000Z",
+    };
+    const tabAQuiz = {
+      ...quizBase,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 32,
+      dueAt: "2027-01-21T02:00:00.000Z",
+      lastStudiedAt: "2026-12-20T02:00:00.000Z",
+      fsrsDifficulty: 4.9,
+      fsrsStability: 32,
+      fsrsState: "review",
+      fsrsLastReviewAt: "2026-12-20T02:00:00.000Z",
+    };
+    const mergedExposureAndQuiz = mergeLatestWordProgress(
+      tabBExposure,
+      tabAQuiz,
+      quizBase
+    );
+    assertEqual(
+      mergedExposureAndQuiz.lastStudiedAt,
+      "2026-12-20T03:00:00.000Z",
+      "lastStudiedAt은 최신 노출 시각 유지"
+    );
+    assertEqual(mergedExposureAndQuiz.intervalDays, 32);
+    assertEqual(mergedExposureAndQuiz.dueAt, "2027-01-21T02:00:00.000Z");
+    assertEqual(mergedExposureAndQuiz.streak, 2);
+    assertEqual(mergedExposureAndQuiz.fsrsStability, 32);
+    assertEqual(
+      mergedExposureAndQuiz.fsrsLastReviewAt,
+      "2026-12-20T02:00:00.000Z"
+    );
+
+    // 구(legacy) 레코드(wrongCount=1, fsrsLapses=0)를 양쪽 탭에서 모두 정답 처리하면
+    // 시딩으로 인한 fsrsLapses 이중 합산이 발생하지 않아야 합니다.
+    const legacyBase = {
+      ...createWordProgress("word-legacy"),
+      wrongCount: 1,
+      correctCount: 1,
+      streak: 1,
+      repetitions: 2,
+      exposures: 2,
+      intervalDays: 1,
+      dueAt: "2026-12-11T00:00:00.000Z",
+      lastStudiedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const legacyTabARight = {
+      ...legacyBase,
+      correctCount: 2,
+      streak: 2,
+      repetitions: 3,
+      exposures: 3,
+      intervalDays: 2,
+      dueAt: "2026-12-13T00:00:00.000Z",
+      lastStudiedAt: "2026-12-11T00:00:00.000Z",
+      fsrsDifficulty: 7,
+      fsrsStability: 2,
+      fsrsLapses: 1,
+      fsrsState: "review",
+      fsrsLastReviewAt: "2026-12-11T00:00:00.000Z",
+    };
+    const legacyTabBRight = {
+      ...legacyTabARight,
+      lastStudiedAt: "2026-12-11T01:00:00.000Z",
+      fsrsLastReviewAt: "2026-12-11T01:00:00.000Z",
+    };
+    const mergedLegacyBothRight = mergeLatestWordProgress(
+      legacyTabARight,
+      legacyTabBRight,
+      legacyBase
+    );
+    assertEqual(mergedLegacyBothRight.wrongCount, 1);
+    assertEqual(
+      mergedLegacyBothRight.fsrsLapses,
+      1,
+      "구 레코드 동시 정답 시 fsrsLapses 이중 합산 금지"
+    );
+
+    // 한쪽은 정답, 다른 쪽은 오답이면 lapses는 정확히 1 증가해 2가 됩니다.
+    const legacyTabBWrong = {
+      ...legacyBase,
+      wrongCount: 2,
+      streak: 0,
+      repetitions: 3,
+      exposures: 3,
+      intervalDays: 0,
+      dueAt: "2026-12-12T01:00:00.000Z",
+      lastStudiedAt: "2026-12-11T01:00:00.000Z",
+      fsrsDifficulty: 8.5,
+      fsrsStability: 0.5,
+      fsrsLapses: 2,
+      fsrsState: "relearning",
+      fsrsLastReviewAt: "2026-12-11T01:00:00.000Z",
+    };
+    const mergedLegacyRightAndWrong = mergeLatestWordProgress(
+      legacyTabARight,
+      legacyTabBWrong,
+      legacyBase
+    );
+    assertEqual(mergedLegacyRightAndWrong.wrongCount, 2);
+    assertEqual(
+      mergedLegacyRightAndWrong.fsrsLapses,
+      2,
+      "구 레코드 정답+오답 병합 시 lapses는 2"
+    );
+
+    // 양쪽 모두 미시딩 노출만 있는 경우 fsrsLapses는 0을 유지합니다.
+    const legacyExposeA = {
+      ...legacyBase,
+      exposures: 3,
+      lastStudiedAt: "2026-12-11T00:00:00.000Z",
+    };
+    const legacyExposeB = {
+      ...legacyBase,
+      exposures: 3,
+      lastStudiedAt: "2026-12-11T01:00:00.000Z",
+    };
+    const mergedLegacyExpose = mergeLatestWordProgress(
+      legacyExposeA,
+      legacyExposeB,
+      legacyBase
+    );
+    assertEqual(
+      mergedLegacyExpose.fsrsLapses,
+      0,
+      "미시딩 노출 병합 시 fsrsLapses=0 유지"
+    );
+  });
+
   runner.test("IndexedDB: saveWordProgressBatch 배치 내 중복 itemId 거부", async () => {
     await deleteIndexedDb(TEST_DB_NAME);
     const repo = new VocaRepository(TEST_DB_NAME);
@@ -1000,6 +1368,137 @@ export function registerDbTests(runner) {
       assertEqual(summary.progressCount, 1);
     } finally {
       repo.close();
+    }
+  });
+
+  runner.test("IndexedDB: 기존 상위 버전(v2/v3) DB에서 데이터 보존 열기 및 누락 스토어·인덱스 비파괴 복구", async () => {
+    const HIGHER_DB = `${TEST_DB_NAME}_higher_ver`;
+    await deleteIndexedDb(HIGHER_DB);
+    try {
+      const seededItem = {
+        id: "v2-item-1",
+        dayNumber: 1,
+        itemType: "word",
+        english: "preserve",
+        korean: "보존하다",
+        phonetic: "",
+        exampleEn: "",
+        exampleKo: "",
+      };
+      const seededStage = {
+        stageNumber: 1,
+        dayNumber: 1,
+        stageIndexInDay: 1,
+        itemIds: ["v2-item-1"],
+        isUnlocked: true,
+        isFlashcardCompleted: true,
+        isFirstQuizPassed: true,
+        isCleared: true,
+        bestFirstRate: 100,
+        bestCumulativeRate: 0,
+        stars: 3,
+      };
+      const seededProgress = {
+        ...createWordProgress("v2-item-1"),
+        correctCount: 5,
+        streak: 5,
+        repetitions: 5,
+        exposures: 5,
+        intervalDays: 16,
+        lastStudiedAt: "2026-01-10T00:00:00.000Z",
+        dueAt: "2026-01-26T00:00:00.000Z",
+      };
+
+      // 1. 기존 브라우저에 v2 DB가 있고 모든 필수 스토어가 있는 경우 -> 그대로 열어 데이터 보존
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open(HIGHER_DB, 2);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          db.createObjectStore("vocabulary_items", { keyPath: "id" }).createIndex(
+            "by_day",
+            "dayNumber",
+            { unique: false }
+          );
+          db.createObjectStore("stages", { keyPath: "stageNumber" }).createIndex(
+            "by_day",
+            "dayNumber",
+            { unique: false }
+          );
+          db.createObjectStore("word_progress", { keyPath: "itemId" });
+          db.createObjectStore("app_settings", { keyPath: "id" });
+          db.createObjectStore("extra_v2_store", { keyPath: "k" });
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(
+            ["vocabulary_items", "stages", "word_progress"],
+            "readwrite"
+          );
+          tx.objectStore("vocabulary_items").put(seededItem);
+          tx.objectStore("stages").put(seededStage);
+          tx.objectStore("word_progress").put(seededProgress);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+
+      const repoV2 = new VocaRepository(HIGHER_DB);
+      try {
+        const db = await repoV2.open();
+        assertEqual(db.version, 2, "상위 버전(v2) DB는 강제 하향/삭제 없이 그대로 열려야 함");
+        const items = await repoV2.getItemsByDay(1);
+        assertEqual(items.length, 1);
+        assertEqual(items[0].english, "preserve");
+        const progress = await repoV2.getWordProgress("v2-item-1");
+        assertEqual(progress.correctCount, 5);
+        assertEqual(progress.intervalDays, 16);
+      } finally {
+        repoV2.close();
+      }
+
+      // 2. 상위 버전(v3) DB에 word_progress 스토어와 by_day 인덱스가 빠진 경우 -> v4로 비파괴 보완
+      await deleteIndexedDb(HIGHER_DB);
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open(HIGHER_DB, 3);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          db.createObjectStore("vocabulary_items", { keyPath: "id" });
+          db.createObjectStore("stages", { keyPath: "stageNumber" });
+          db.createObjectStore("app_settings", { keyPath: "id" });
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(["vocabulary_items", "stages"], "readwrite");
+          tx.objectStore("vocabulary_items").put(seededItem);
+          tx.objectStore("stages").put(seededStage);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+
+      const repoV3 = new VocaRepository(HIGHER_DB);
+      try {
+        const db = await repoV3.open();
+        assertEqual(db.version, 4, "누락 스토어·인덱스는 현재 버전+1로 보완");
+        const items = await repoV3.getItemsByDay(1);
+        assertEqual(items.length, 1, "기존 단어 데이터 보존 확인");
+        assertEqual(items[0].english, "preserve");
+        await repoV3.saveWordProgressBatch([seededProgress]);
+        const progress = await repoV3.getWordProgress("v2-item-1");
+        assertEqual(progress.correctCount, 5, "복구된 스토어에 진도 저장 확인");
+      } finally {
+        repoV3.close();
+      }
+    } finally {
+      await deleteIndexedDb(HIGHER_DB);
     }
   });
 

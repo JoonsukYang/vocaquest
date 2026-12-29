@@ -1,10 +1,12 @@
 import {
+  FSRS6_DEFAULT_PARAMETERS,
   applyAnswerToProgress,
   applyExposureToProgress,
   buildKoreanTypingHint,
   buildQuizQuestions,
   buildTypingHint,
   calculateAccuracyPercent,
+  calculateRetrievability,
   calculateStars,
   calculateWordWeight,
   canStartFirstQuiz,
@@ -452,6 +454,15 @@ export function registerStageEngineTests(runner) {
     );
   });
 
+  const assertClose = (actual, expected, epsilon = 1e-9, message = "") => {
+    assertTrue(
+      typeof actual === "number" &&
+        Number.isFinite(actual) &&
+        Math.abs(actual - expected) <= epsilon,
+      `${message} (기대값: ${expected}, 실제값: ${actual})`
+    );
+  };
+
   runner.test("applyAnswerToProgress: 정오답 횟수·연속정답 갱신 및 불변성 확인", () => {
     const initial = createWordProgress("w1");
     const afterCorrect = applyAnswerToProgress(
@@ -482,7 +493,7 @@ export function registerStageEngineTests(runner) {
     assertEqual(afterWrong.streak, 0, "오답 시 연속 정답(streak) 초기화");
   });
 
-  runner.test("SRS: 정답 시 간격 확장·졸업 전환, 오답 시 간격 초기화 및 재출제 간격 적용", () => {
+  runner.test("SRS: 정답 시 FSRS 간격 확장·졸업 전환, 오답 시 간격 초기화 및 재출제 간격 적용", () => {
     const settings = createDefaultSettings();
 
     const first = applyAnswerToProgress(
@@ -494,8 +505,12 @@ export function registerStageEngineTests(runner) {
     );
     assertEqual(first.repetitions, 1);
     assertEqual(first.exposures, 1);
-    assertEqual(first.intervalDays, 1);
-    assertEqual(first.dueAt, "2026-01-02T00:00:00.000Z");
+    assertEqual(first.intervalDays, 2, "FSRS-6 Good 초기 간격");
+    assertEqual(first.dueAt, "2026-01-03T00:00:00.000Z");
+    assertEqual(first.fsrsStability, 2.3065);
+    assertEqual(first.fsrsLapses, 0);
+    assertEqual(first.fsrsState, "review");
+    assertEqual(first.fsrsLastReviewAt, "2026-01-01T00:00:00.000Z");
 
     const wrong = applyAnswerToProgress(
       first,
@@ -507,11 +522,17 @@ export function registerStageEngineTests(runner) {
     assertEqual(wrong.intervalDays, 0);
     assertEqual(wrong.isMastered, false);
     assertEqual(wrong.dueAt, "2026-01-03T00:00:00.000Z", "기본 재출제 간격 1일");
+    assertTrue(
+      wrong.fsrsStability < first.fsrsStability,
+      "오답 시 FSRS 안정성 감소"
+    );
+    assertEqual(wrong.fsrsLapses, 1);
+    assertEqual(wrong.fsrsState, "relearning");
 
     const almostMastered = {
       ...createWordProgress("w2"),
       streak: 2,
-      intervalDays: 16,
+      intervalDays: 35,
       repetitions: 8,
       exposures: 10,
     };
@@ -524,8 +545,8 @@ export function registerStageEngineTests(runner) {
     );
     assertEqual(graduated.streak, 3);
     assertEqual(graduated.isMastered, true, "간격 35일·연속 정답 3회로 졸업");
-    assertEqual(graduated.intervalDays, 60, "졸업 후 유지 복습 간격");
-    assertEqual(graduated.dueAt, "2026-03-02T00:00:00.000Z");
+    assertEqual(graduated.intervalDays, 35, "졸업 후에도 FSRS 계산 간격 사용");
+    assertEqual(graduated.dueAt, "2026-02-05T00:00:00.000Z");
 
     const exposed = applyExposureToProgress(
       graduated,
@@ -535,6 +556,11 @@ export function registerStageEngineTests(runner) {
     assertEqual(exposed.exposures, 12);
     assertEqual(exposed.repetitions, graduated.repetitions, "노출 기록은 인출 횟수를 늘리지 않음");
     assertEqual(exposed.dueAt, graduated.dueAt, "노출 기록은 기한을 바꾸지 않음");
+    assertEqual(
+      exposed.fsrsLastReviewAt,
+      graduated.fsrsLastReviewAt,
+      "노출 기록은 FSRS 경과일 기준 시각을 바꾸지 않음"
+    );
   });
 
   runner.test("pickCumulativeItems: 복습 기한이 지난 단어를 우선 출제", () => {
@@ -566,6 +592,11 @@ export function registerStageEngineTests(runner) {
         {
           ...createWordProgress("future_word"),
           dueAt: "2026-01-20T00:00:00.000Z",
+          fsrsDifficulty: 5,
+          fsrsStability: 100,
+          fsrsLapses: 0,
+          fsrsState: "review",
+          fsrsLastReviewAt: "2026-01-10T00:00:00.000Z",
         },
       ],
     ]);
@@ -682,6 +713,11 @@ export function registerStageEngineTests(runner) {
       progressMap.set(id, {
         ...createWordProgress(id),
         dueAt: futureIso,
+        fsrsDifficulty: 5,
+        fsrsStability: 100,
+        fsrsLapses: 0,
+        fsrsState: "review",
+        fsrsLastReviewAt: "2026-01-10T00:00:00.000Z",
       });
     }
     const hardId = "future_hard";
@@ -699,6 +735,11 @@ export function registerStageEngineTests(runner) {
       wrongCount: 6,
       streak: 0,
       dueAt: futureIso,
+      fsrsDifficulty: 5,
+      fsrsStability: 100,
+      fsrsLapses: 0,
+      fsrsState: "review",
+      fsrsLastReviewAt: "2026-01-10T00:00:00.000Z",
     });
 
     const rng = createSeededRandom(2026);
@@ -729,6 +770,406 @@ export function registerStageEngineTests(runner) {
     assertTrue(
       hardPicked > cleanPicked * 2,
       `오답 단어(${hardPicked})가 일반 단어(${cleanPicked})보다 자주 선택되어야 함`
+    );
+  });
+
+  runner.test("FSRS-6: 공식 기본 가중치·Hard<Good·자가 인정 Hard 처리", () => {
+    assertEqual(FSRS6_DEFAULT_PARAMETERS.length, 21);
+    assertEqual(FSRS6_DEFAULT_PARAMETERS[0], 0.212);
+    assertEqual(FSRS6_DEFAULT_PARAMETERS[20], 0.1542);
+    assertClose(calculateRetrievability(10, 0), 1, 1e-12, "경과 0일 R=1");
+    assertClose(calculateRetrievability(10, 10), 0.9, 1e-9, "S 경과 시 R=0.90");
+    assertEqual(calculateRetrievability(NaN, 1), 0, "NaN 안정성 방어");
+    assertEqual(calculateRetrievability(0, 1), 0, "0 이하 안정성 방어");
+    assertClose(
+      calculateRetrievability(10, -5),
+      1,
+      1e-12,
+      "음수 경과일은 0일로 보정"
+    );
+
+    const settings = createDefaultSettings();
+    const first = applyAnswerToProgress(
+      null,
+      "w",
+      true,
+      "2026-01-01T00:00:00.000Z",
+      settings
+    );
+    const nextTime = "2026-01-03T00:00:00.000Z";
+    const good = applyAnswerToProgress(first, "w", true, nextTime, settings);
+    const hard = applyAnswerToProgress(first, "w", true, nextTime, settings, {
+      usedHint: true,
+    });
+    const approved = applyAnswerToProgress(
+      first,
+      "w",
+      true,
+      nextTime,
+      settings,
+      { selfApproved: true }
+    );
+
+    assertTrue(
+      hard.fsrsStability < good.fsrsStability,
+      "Hard 안정성은 Good보다 작아야 함"
+    );
+    assertTrue(
+      hard.intervalDays < good.intervalDays,
+      "Hard 간격은 Good보다 짧아야 함"
+    );
+    assertTrue(
+      hard.fsrsDifficulty > good.fsrsDifficulty,
+      "Hard 난이도는 Good보다 높아야 함"
+    );
+    assertEqual(
+      approved.fsrsStability,
+      hard.fsrsStability,
+      "유사 뜻 자가 인정은 Hard로 처리"
+    );
+    assertEqual(approved.intervalDays, hard.intervalDays);
+
+    // 정답이 아니면 힌트/자가 인정 플래그와 무관하게 Again이 우선합니다.
+    const wrongWithFlags = applyAnswerToProgress(
+      first,
+      "w",
+      false,
+      nextTime,
+      settings,
+      { usedHint: true, selfApproved: true }
+    );
+    assertEqual(wrongWithFlags.fsrsLapses, 1);
+    assertEqual(wrongWithFlags.fsrsState, "relearning");
+    assertEqual(wrongWithFlags.intervalDays, 0);
+  });
+
+  runner.test("FSRS-6: 조기 복습 성장 감소 및 오답 안정성 감소 검증", () => {
+    const settings = createDefaultSettings();
+    const first = applyAnswerToProgress(
+      null,
+      "w",
+      true,
+      "2026-01-01T00:00:00.000Z",
+      settings
+    );
+    const early = applyAnswerToProgress(
+      first,
+      "w",
+      true,
+      "2026-01-02T00:00:00.000Z",
+      settings
+    );
+    const onTime = applyAnswerToProgress(
+      first,
+      "w",
+      true,
+      "2026-01-03T00:00:00.000Z",
+      settings
+    );
+    const late = applyAnswerToProgress(
+      first,
+      "w",
+      true,
+      "2026-01-10T00:00:00.000Z",
+      settings
+    );
+
+    assertTrue(
+      early.fsrsStability < onTime.fsrsStability &&
+        onTime.fsrsStability < late.fsrsStability,
+      "조기 복습 < 정시 복습 < 지연 복습 안정성 성장"
+    );
+    assertTrue(
+      early.intervalDays < onTime.intervalDays &&
+        onTime.intervalDays < late.intervalDays,
+      "조기 복습 간격이 정시·지연보다 짧아야 함"
+    );
+
+    const wrong = applyAnswerToProgress(
+      onTime,
+      "w",
+      false,
+      "2026-01-04T00:00:00.000Z",
+      settings
+    );
+    assertTrue(
+      wrong.fsrsStability < onTime.fsrsStability,
+      "오답 시 안정성이 감소해야 함"
+    );
+    assertEqual(wrong.fsrsLapses, 1);
+    assertEqual(wrong.fsrsState, "relearning");
+    assertEqual(wrong.intervalDays, 0);
+  });
+
+  runner.test("FSRS-6: 구 레코드 시딩·원본 불변 및 NaN/역전 시각 방어", () => {
+    const settings = createDefaultSettings();
+    const legacy = {
+      ...createWordProgress("legacy"),
+      wrongCount: 2,
+      correctCount: 4,
+      streak: 1,
+      repetitions: 6,
+      exposures: 6,
+      intervalDays: 16,
+      dueAt: "2026-01-17T00:00:00.000Z",
+      lastStudiedAt: "2026-01-01T00:00:00.000Z",
+      isMastered: false,
+    };
+    const legacySnapshot = { ...legacy };
+
+    const answered = applyAnswerToProgress(
+      legacy,
+      "legacy",
+      true,
+      "2026-01-01T00:00:00.000Z",
+      settings
+    );
+    assertEqual(legacy.correctCount, legacySnapshot.correctCount, "원본 카운트 불변");
+    assertEqual(legacy.dueAt, legacySnapshot.dueAt, "원본 기한 불변");
+    assertEqual(legacy.intervalDays, legacySnapshot.intervalDays, "원본 간격 불변");
+    assertEqual(legacy.fsrsStability, null, "시딩은 저장 전 원본을 변경하지 않음");
+    assertEqual(answered.fsrsStability, 16, "기존 간격으로 안정성 시딩");
+    assertEqual(answered.fsrsLapses, 2, "fsrsLapses는 wrongCount로 시딩");
+
+    // 이전 복습 시각이 학습 시각보다 미래인 역전 입력도 0일로 보정합니다.
+    const reversed = applyAnswerToProgress(
+      {
+        ...legacy,
+        lastStudiedAt: "2026-01-10T00:00:00.000Z",
+        fsrsDifficulty: 5,
+        fsrsStability: 16,
+        fsrsLapses: 2,
+        fsrsState: "review",
+        fsrsLastReviewAt: "2026-01-10T00:00:00.000Z",
+      },
+      "legacy",
+      true,
+      "2026-01-01T00:00:00.000Z",
+      settings
+    );
+    assertTrue(
+      Number.isFinite(reversed.fsrsStability) && reversed.fsrsStability <= 16,
+      "역전 시각은 경과 0일로 보정"
+    );
+    assertTrue(Number.isFinite(reversed.fsrsDifficulty));
+
+    const malformed = applyAnswerToProgress(
+      {
+        ...createWordProgress("bad"),
+        wrongCount: 1,
+        correctCount: 2,
+        repetitions: 3,
+        exposures: 3,
+        intervalDays: 3,
+        lastStudiedAt: "2026-01-01T00:00:00.000Z",
+        fsrsDifficulty: NaN,
+        fsrsStability: NaN,
+        fsrsLastReviewAt: "not-a-date",
+      },
+      "bad",
+      true,
+      "2026-01-02T00:00:00.000Z",
+      settings
+    );
+    assertTrue(Number.isFinite(malformed.fsrsStability));
+    assertTrue(
+      Number.isFinite(malformed.fsrsDifficulty) &&
+        malformed.fsrsDifficulty >= 1 &&
+        malformed.fsrsDifficulty <= 10,
+      "난이도는 1~10 범위로 보정"
+    );
+
+    const invalidStudyTime = applyAnswerToProgress(
+      null,
+      "bad-time",
+      true,
+      "not-a-date",
+      settings
+    );
+    assertTrue(Number.isFinite(invalidStudyTime.fsrsStability));
+    assertTrue(
+      Number.isFinite(Date.parse(invalidStudyTime.fsrsLastReviewAt)),
+      "fsrsLastReviewAt은 유효한 ISO 시각으로 보정"
+    );
+    assertTrue(Number.isFinite(Date.parse(invalidStudyTime.dueAt)));
+  });
+
+  runner.test("pickCumulativeItems: R<=0.90 우선·신규/시딩 불가 due 처리", () => {
+    const nowMs = Date.parse("2026-01-10T00:00:00.000Z");
+    const nowIso = "2026-01-10T00:00:00.000Z";
+    const futureDue = "2026-02-10T00:00:00.000Z";
+    const lowRItem = createVocabularyItem({
+      id: "low_r",
+      dayNumber: 1,
+      itemType: "word",
+      english: "lowr",
+      korean: "낮은기억",
+    });
+    const highRItem = createVocabularyItem({
+      id: "high_r",
+      dayNumber: 1,
+      itemType: "word",
+      english: "highr",
+      korean: "높은기억",
+    });
+    const highRProgress = {
+      ...createWordProgress("high_r"),
+      dueAt: futureDue,
+      fsrsDifficulty: 5,
+      fsrsStability: 100,
+      fsrsLapses: 0,
+      fsrsState: "review",
+      fsrsLastReviewAt: nowIso,
+    };
+    const progressMap = new Map([
+      [
+        "low_r",
+        {
+          ...createWordProgress("low_r"),
+          dueAt: futureDue,
+          fsrsDifficulty: 5,
+          fsrsStability: 2,
+          fsrsLapses: 0,
+          fsrsState: "review",
+          fsrsLastReviewAt: "2025-12-31T00:00:00.000Z",
+        },
+      ],
+      ["high_r", highRProgress],
+    ]);
+    const beforeSnapshot = JSON.stringify(Array.from(progressMap.entries()));
+
+    const picked = pickCumulativeItems(
+      [highRItem, lowRItem],
+      progressMap,
+      1,
+      2.5,
+      () => 0,
+      { nowMs, settings: createDefaultSettings() }
+    );
+    assertEqual(
+      picked[0].id,
+      "low_r",
+      "기한 전이라도 R이 0.90 이하이면 future보다 우선 출제"
+    );
+    assertEqual(
+      JSON.stringify(Array.from(progressMap.entries())),
+      beforeSnapshot,
+      "선택 과정에서 진도 객체를 변경하지 않아야 함"
+    );
+
+    // 시딩 불가(빈 진도) 단어는 dueAt이 미래여도 due로 취급합니다.
+    const newItem = createVocabularyItem({
+      id: "new_word",
+      dayNumber: 1,
+      itemType: "word",
+      english: "newword",
+      korean: "신규",
+    });
+    const newMap = new Map([
+      ["high_r", highRProgress],
+      [
+        "new_word",
+        {
+          ...createWordProgress("new_word"),
+          dueAt: futureDue,
+        },
+      ],
+    ]);
+    const pickedNew = pickCumulativeItems(
+      [highRItem, newItem],
+      newMap,
+      1,
+      2.5,
+      () => 0,
+      { nowMs, settings: createDefaultSettings() }
+    );
+    assertEqual(
+      pickedNew[0].id,
+      "new_word",
+      "신규/시딩 불가 단어는 due로 취급"
+    );
+
+    // 오답 직후(learning/relearning) 설정된 wrongRetryIntervalDays 유예 기간이 남아 있으면
+    // R<=0.90 조건으로 앞당기지 않고 dueAt을 존중합니다.
+    const retrySettings = createDefaultSettings({ wrongRetryIntervalDays: 7 });
+    const wrongProgress = applyAnswerToProgress(
+      null,
+      "wrong_grace",
+      false,
+      "2026-01-01T00:00:00.000Z",
+      retrySettings
+    );
+    const wrongGraceItem = createVocabularyItem({
+      id: "wrong_grace",
+      dayNumber: 1,
+      itemType: "word",
+      english: "grace",
+      korean: "유예",
+    });
+    const dueReviewItem = createVocabularyItem({
+      id: "due_review",
+      dayNumber: 1,
+      itemType: "word",
+      english: "duereview",
+      korean: "복습기한",
+    });
+    const graceMap = new Map([
+      ["wrong_grace", wrongProgress],
+      [
+        "due_review",
+        {
+          ...createWordProgress("due_review"),
+          dueAt: futureDue,
+          fsrsDifficulty: 5,
+          fsrsStability: 2,
+          fsrsLapses: 0,
+          fsrsState: "review",
+          fsrsLastReviewAt: "2025-12-30T00:00:00.000Z",
+        },
+      ],
+    ]);
+    const pickedAfter1Day = pickCumulativeItems(
+      [wrongGraceItem, dueReviewItem],
+      graceMap,
+      1,
+      2.5,
+      () => 0,
+      {
+        nowMs: Date.parse("2026-01-02T00:00:00.000Z"),
+        settings: retrySettings,
+      }
+    );
+    assertEqual(
+      pickedAfter1Day[0].id,
+      "due_review",
+      "유예 기간 중인 learning/relearning 단어보다 R<=0.90 review 단어를 우선 출제"
+    );
+    const pickedAfter7Days = pickCumulativeItems(
+      [wrongGraceItem, { ...highRItem, id: "high_r_2" }],
+      new Map([
+        ["wrong_grace", wrongProgress],
+        [
+          "high_r_2",
+          {
+            ...highRProgress,
+            itemId: "high_r_2",
+            dueAt: futureDue,
+            fsrsLastReviewAt: "2026-01-08T00:00:00.000Z",
+          },
+        ],
+      ]),
+      1,
+      2.5,
+      () => 0,
+      {
+        nowMs: Date.parse("2026-01-08T00:00:00.000Z"),
+        settings: retrySettings,
+      }
+    );
+    assertEqual(
+      pickedAfter7Days[0].id,
+      "wrong_grace",
+      "유예 기간 만료 후에는 due로 우선 출제"
     );
   });
 

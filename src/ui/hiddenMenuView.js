@@ -554,14 +554,6 @@ export function renderHiddenMenuView(container, state, handlers) {
     10,
     1
   );
-  const maintenanceIntervalField = createNumberField(
-    "setting-srs-maintenance-interval",
-    "졸업 후 유지 복습 간격 (일)",
-    currentSettings.srsMaintenanceIntervalDays ?? 60,
-    14,
-    180,
-    1
-  );
   const wrongRetryField = createNumberField(
     "setting-wrong-retry-days",
     "틀린 단어 재출제까지 (일)",
@@ -605,7 +597,6 @@ export function renderHiddenMenuView(container, state, handlers) {
     ttsField.group,
     graduationIntervalField.group,
     graduationStreakField.group,
-    maintenanceIntervalField.group,
     wrongRetryField.group,
     flashcardModeGroup
   );
@@ -693,10 +684,6 @@ export function renderHiddenMenuView(container, state, handlers) {
         ),
         srsGraduationStreak: Number.parseInt(
           graduationStreakField.input.value,
-          10
-        ),
-        srsMaintenanceIntervalDays: Number.parseInt(
-          maintenanceIntervalField.input.value,
           10
         ),
         wrongRetryIntervalDays: Number.parseInt(

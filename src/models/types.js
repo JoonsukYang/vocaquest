@@ -49,6 +49,11 @@
  * @property {number} intervalDays - 현재 SRS 간격(일, 신규 단어는 0)
  * @property {string | null} dueAt - 다음 복습 예정 시각 (ISO 8601, null이면 즉시 복습 대상)
  * @property {boolean} isMastered - 졸업(유지 복습 단계) 여부
+ * @property {number | null} fsrsDifficulty - FSRS 난이도 D (1~10, 미초기화 시 null)
+ * @property {number | null} fsrsStability - FSRS 안정성 S (일, 0 초과, 미초기화 시 null)
+ * @property {number} fsrsLapses - FSRS 실패(Again) 누적 횟수
+ * @property {"new" | "learning" | "review" | "relearning"} fsrsState - FSRS 학습 상태
+ * @property {string | null} fsrsLastReviewAt - 마지막 FSRS 복습 시각 (ISO 8601, null이면 미복습)
  */
 
 /**
@@ -303,6 +308,11 @@ export function createWordProgress(itemId) {
     intervalDays: 0,
     dueAt: null,
     isMastered: false,
+    fsrsDifficulty: null,
+    fsrsStability: null,
+    fsrsLapses: 0,
+    fsrsState: "new",
+    fsrsLastReviewAt: null,
   };
 }
 

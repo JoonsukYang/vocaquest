@@ -4,8 +4,463 @@ import { shuffleArray } from "./csvImporter.js";
 const MIN_WORD_WEIGHT = 0.5;
 const MAX_WORD_WEIGHT = 4;
 const STREAK_WEIGHT_DECAY = 0.3;
-const SRS_INTERVAL_STEPS = [1, 3, 7, 16, 35, 60, 90, 120, 180];
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+// FSRS-6 기본 가중치 w0~w20.
+// 출처: open-spaced-repetition/fsrs-rs src/inference_v6.rs의 FSRS6_DEFAULT_PARAMETERS,
+// 수식: 같은 저장소 src/model_v6.rs (FSRS-6 스칼라 구현).
+export const FSRS6_DEFAULT_PARAMETERS = Object.freeze([
+  0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722,
+  0.1666, 0.796, 1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425,
+  0.0912, 0.0658, 0.1542,
+]);
+
+const FSRS_DESIRED_RETENTION = 0.9;
+const FSRS_S_MIN = 0.001;
+const FSRS_S_MAX = 36500;
+const FSRS_D_MIN = 1;
+const FSRS_D_MAX = 10;
+const FSRS_MAX_INTERVAL_DAYS = 36500;
+const FSRS_VALID_STATES = new Set([
+  "new",
+  "learning",
+  "review",
+  "relearning",
+]);
+
+/**
+ * 숫자를 지정 범위로 제한합니다. NaN/Infinity는 최솟값으로 보정합니다.
+ * @param {number} value - 원본 값
+ * @param {number} min - 최솟값
+ * @param {number} max - 최댓값
+ * @returns {number} 제한된 값
+ */
+function clampNumber(value, min, max) {
+  if (typeof value !== "number" || Number.isNaN(value)) {
+    return min;
+  }
+  if (!Number.isFinite(value)) {
+    return value > 0 ? max : min;
+  }
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * ISO 8601 시각 문자열인지 확인합니다.
+ * @param {unknown} value - 검사할 값
+ * @returns {boolean} 해석 가능한 날짜 문자열 여부
+ */
+function isValidIsoDate(value) {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * FSRS-6 망각곡선의 감쇠 지수와 계수를 반환합니다.
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {{ decay: number, factor: number }} 감쇠 지수와 계수
+ */
+function getFsrsCurveConstants(parameters = FSRS6_DEFAULT_PARAMETERS) {
+  const decay = -parameters[20];
+  const factor = Math.exp(Math.log(0.9) / decay) - 1;
+  return { decay, factor };
+}
+
+/**
+ * 경과 일수에 따른 현재 기억 회상 확률 R을 계산합니다.
+ * @param {number} stability - 안정성 S (일)
+ * @param {number} elapsedDays - 마지막 복습 후 경과 일수
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 0~1 사이의 회상 확률
+ */
+export function calculateRetrievability(
+  stability,
+  elapsedDays,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  if (
+    typeof stability !== "number" ||
+    !Number.isFinite(stability) ||
+    stability <= 0
+  ) {
+    return 0;
+  }
+  const t =
+    typeof elapsedDays === "number" && Number.isFinite(elapsedDays)
+      ? Math.max(0, elapsedDays)
+      : 0;
+  const { decay, factor } = getFsrsCurveConstants(parameters);
+  const r = Math.pow((t / stability) * factor + 1, decay);
+  if (!Number.isFinite(r)) {
+    return 0;
+  }
+  return Math.min(1, Math.max(0, r));
+}
+
+/**
+ * 목표 기억률에 도달하는 다음 복습 간격(일)을 계산합니다.
+ * @param {number} stability - 안정성 S (일)
+ * @param {number} [desiredRetention] - 목표 기억률
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 1~36500 사이의 정수 일수
+ */
+function calculateFsrsIntervalDays(
+  stability,
+  desiredRetention = FSRS_DESIRED_RETENTION,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  if (
+    typeof stability !== "number" ||
+    !Number.isFinite(stability) ||
+    stability <= 0
+  ) {
+    return 1;
+  }
+  const retention =
+    typeof desiredRetention === "number" &&
+    Number.isFinite(desiredRetention) &&
+    desiredRetention > 0 &&
+    desiredRetention < 1
+      ? desiredRetention
+      : FSRS_DESIRED_RETENTION;
+  const { decay, factor } = getFsrsCurveConstants(parameters);
+  const raw =
+    (stability / factor) * (Math.pow(retention, 1 / decay) - 1);
+  if (!Number.isFinite(raw)) {
+    return FSRS_MAX_INTERVAL_DAYS;
+  }
+  return Math.min(
+    FSRS_MAX_INTERVAL_DAYS,
+    Math.max(1, Math.round(raw))
+  );
+}
+
+/**
+ * 등급(G)에 따른 초기 안정성을 반환합니다.
+ * @param {number} grade - 1: Again, 2: Hard, 3: Good, 4: Easy
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 초기 안정성
+ */
+function getFsrsInitialStability(
+  grade,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  const index = Math.min(3, Math.max(0, grade - 1));
+  return parameters[index];
+}
+
+/**
+ * 등급(G)에 따른 초기 난이도를 계산합니다.
+ * @param {number} grade - 1: Again, 2: Hard, 3: Good, 4: Easy
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 초기 난이도 (보정 전)
+ */
+function getFsrsInitialDifficulty(
+  grade,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  return parameters[4] - Math.exp(parameters[5] * (grade - 1)) + 1;
+}
+
+/**
+ * 복습 등급에 따른 난이도 D를 갱신합니다. (선형 감쇠 + 평균 회귀)
+ * @param {number} difficulty - 현재 난이도
+ * @param {number} grade - 1: Again, 2: Hard, 3: Good, 4: Easy
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 갱신된 난이도 (1~10)
+ */
+function getNextFsrsDifficulty(
+  difficulty,
+  grade,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  const lastD = clampNumber(difficulty, FSRS_D_MIN, FSRS_D_MAX);
+  const deltaD = -parameters[6] * (grade - 3);
+  const damped = lastD + ((10 - lastD) * deltaD) / 9;
+  const target = getFsrsInitialDifficulty(4, parameters);
+  const reverted =
+    parameters[7] * (target - damped) + damped;
+  return clampNumber(reverted, FSRS_D_MIN, FSRS_D_MAX);
+}
+
+/**
+ * 성공(Again 제외) 복습 후 안정성을 계산합니다.
+ * @param {number} lastS - 이전 안정성
+ * @param {number} lastD - 이전 난이도
+ * @param {number} retrievability - 복습 시점의 회상 확률
+ * @param {number} grade - 2: Hard, 3: Good, 4: Easy
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 갱신된 안정성
+ */
+function getFsrsStabilityAfterSuccess(
+  lastS,
+  lastD,
+  retrievability,
+  grade,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  const hardPenalty = grade === 2 ? parameters[15] : 1;
+  const easyBonus = grade === 4 ? parameters[16] : 1;
+  const growth =
+    Math.exp(parameters[8]) *
+      (11 - lastD) *
+      Math.pow(lastS, -parameters[9]) *
+      (Math.exp((1 - retrievability) * parameters[10]) - 1) *
+      hardPenalty *
+      easyBonus +
+    1;
+  return lastS * growth;
+}
+
+/**
+ * 실패(Again) 복습 후 안정성을 계산합니다.
+ * @param {number} lastS - 이전 안정성
+ * @param {number} lastD - 이전 난이도
+ * @param {number} retrievability - 복습 시점의 회상 확률
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 갱신된 안정성
+ */
+function getFsrsStabilityAfterFailure(
+  lastS,
+  lastD,
+  retrievability,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  const newS =
+    parameters[11] *
+    Math.pow(lastD, -parameters[12]) *
+    (Math.pow(lastS + 1, parameters[13]) - 1) *
+    Math.exp((1 - retrievability) * parameters[14]);
+  const minS =
+    lastS / Math.exp(parameters[17] * parameters[18]);
+  return Math.min(newS, minS);
+}
+
+/**
+ * 같은 날(delta_t = 0) 복습 후 안정성을 계산합니다.
+ * @param {number} lastS - 이전 안정성
+ * @param {number} grade - 복습 등급
+ * @param {readonly number[]} [parameters] - FSRS 파라미터
+ * @returns {number} 갱신된 안정성
+ */
+function getFsrsShortTermStability(
+  lastS,
+  grade,
+  parameters = FSRS6_DEFAULT_PARAMETERS
+) {
+  const sinc =
+    Math.exp(parameters[17] * (grade - 3 + parameters[18])) *
+    Math.pow(lastS, -parameters[19]);
+  const ratio = grade >= 2 ? Math.max(1, sinc) : sinc;
+  return lastS * ratio;
+}
+
+/**
+ * 마지막 FSRS 복습 이후 경과한 정수 일수를 계산합니다.
+ * 음수·NaN·미래 시각은 0일로 보정합니다.
+ * @param {number} nowMs - 현재 시각 (ms)
+ * @param {string | null | undefined} lastReviewAt - 마지막 복습 시각
+ * @returns {number} 0 이상의 정수 일수
+ */
+function calculateElapsedDays(nowMs, lastReviewAt) {
+  if (!Number.isFinite(nowMs) || !isValidIsoDate(lastReviewAt)) {
+    return 0;
+  }
+  const diffDays = (nowMs - Date.parse(lastReviewAt)) / DAY_MS;
+  if (!Number.isFinite(diffDays) || diffDays <= 0) {
+    return 0;
+  }
+  // 공식 fsrs-rs 구현과 동일하게 경과 일수를 반올림합니다.
+  return Math.round(diffDays);
+}
+
+/**
+ * 구 진도에 복습 이력(인출 기록)이 있는지 판단합니다.
+ * 플래시카드 노출만 있는 기록은 신규 단어와 동일하게 취급합니다.
+ * @param {Record<string, any>} progress - 진도 객체
+ * @returns {boolean} 복습 이력 존재 여부
+ */
+function hasLegacyRetrievalHistory(progress) {
+  const repetitions = Number.isFinite(progress.repetitions)
+    ? progress.repetitions
+    : 0;
+  const correctCount = Number.isFinite(progress.correctCount)
+    ? progress.correctCount
+    : 0;
+  const wrongCount = Number.isFinite(progress.wrongCount)
+    ? progress.wrongCount
+    : 0;
+  const intervalDays = Number.isFinite(progress.intervalDays)
+    ? progress.intervalDays
+    : 0;
+  return (
+    repetitions > 0 ||
+    correctCount > 0 ||
+    wrongCount > 0 ||
+    intervalDays > 0 ||
+    progress.isMastered === true
+  );
+}
+
+/**
+ * 진도 객체에서 FSRS 기억 상태를 해석합니다. 구 레코드는 읽기 전용으로 시딩합니다.
+ * @param {Record<string, any> | null | undefined} progress - 진도 객체
+ * @param {{ graduationIntervalDays: number, graduationStreak: number, maintenanceIntervalDays: number, wrongRetryIntervalDays: number }} srs - SRS 설정
+ * @returns {{
+ *   initialized: boolean,
+ *   stability: number,
+ *   difficulty: number,
+ *   state: string,
+ *   lapses: number,
+ *   lastReviewAt: string | null
+ * }} 해석된 FSRS 상태
+ */
+function resolveFsrsMemory(progress, srs) {
+  const source = progress && typeof progress === "object" ? progress : {};
+  const hasStoredState =
+    typeof source.fsrsStability === "number" &&
+    Number.isFinite(source.fsrsStability) &&
+    source.fsrsStability > 0 &&
+    typeof source.fsrsDifficulty === "number" &&
+    Number.isFinite(source.fsrsDifficulty);
+
+  if (hasStoredState) {
+    return {
+      initialized: true,
+      stability: clampNumber(source.fsrsStability, FSRS_S_MIN, FSRS_S_MAX),
+      difficulty: clampNumber(source.fsrsDifficulty, FSRS_D_MIN, FSRS_D_MAX),
+      state: FSRS_VALID_STATES.has(source.fsrsState)
+        ? source.fsrsState
+        : "review",
+      lapses:
+        Number.isInteger(source.fsrsLapses) && source.fsrsLapses >= 0
+          ? source.fsrsLapses
+          : Number.isFinite(source.wrongCount)
+            ? Math.max(0, Math.trunc(source.wrongCount))
+            : 0,
+      lastReviewAt: isValidIsoDate(source.fsrsLastReviewAt)
+        ? source.fsrsLastReviewAt
+        : isValidIsoDate(source.lastStudiedAt)
+          ? source.lastStudiedAt
+          : null,
+    };
+  }
+
+  if (hasLegacyRetrievalHistory(source)) {
+    const legacyInterval =
+      typeof source.intervalDays === "number" &&
+      Number.isFinite(source.intervalDays) &&
+      source.intervalDays > 0
+        ? source.intervalDays
+        : 0;
+    const stability = clampNumber(
+      legacyInterval > 0
+        ? legacyInterval
+        : source.isMastered
+          ? srs.maintenanceIntervalDays
+          : 1,
+      FSRS_S_MIN,
+      FSRS_S_MAX
+    );
+    const wrongCount = Number.isFinite(source.wrongCount)
+      ? Math.max(0, Math.trunc(source.wrongCount))
+      : 0;
+    const correctCount = Number.isFinite(source.correctCount)
+      ? Math.max(0, Math.trunc(source.correctCount))
+      : 0;
+    const total = wrongCount + correctCount;
+    // 구 레코드에는 D가 없으므로 오답률 기반의 이관용 근사치를 사용합니다.
+    const difficulty = clampNumber(
+      total > 0 ? 5 + 4 * (wrongCount / total) : 5,
+      FSRS_D_MIN,
+      FSRS_D_MAX
+    );
+    return {
+      initialized: true,
+      stability,
+      difficulty,
+      state: "review",
+      lapses: wrongCount,
+      lastReviewAt: isValidIsoDate(source.lastStudiedAt)
+        ? source.lastStudiedAt
+        : null,
+    };
+  }
+
+  return {
+    initialized: false,
+    stability: 0,
+    difficulty: 0,
+    state: "new",
+    lapses:
+      Number.isInteger(source.fsrsLapses) && source.fsrsLapses > 0
+        ? source.fsrsLapses
+        : 0,
+    lastReviewAt: null,
+  };
+}
+
+/**
+ * FSRS-6 등급/경과일에 따라 기억 상태를 갱신합니다.
+ * @param {{ initialized: boolean, stability: number, difficulty: number, state: string, lapses: number, lastReviewAt: string | null }} memory - 기존 상태
+ * @param {number} grade - 1: Again, 2: Hard, 3: Good, 4: Easy
+ * @param {number} elapsedDays - 경과 일수
+ * @returns {{ stability: number, difficulty: number, state: "learning" | "review" | "relearning", lapses: number }} 갱신 상태
+ */
+function updateFsrsMemory(memory, grade, elapsedDays) {
+  let stability;
+  let difficulty;
+
+  if (!memory.initialized) {
+    stability = clampNumber(
+      getFsrsInitialStability(grade),
+      FSRS_S_MIN,
+      FSRS_S_MAX
+    );
+    difficulty = clampNumber(
+      getFsrsInitialDifficulty(grade),
+      FSRS_D_MIN,
+      FSRS_D_MAX
+    );
+  } else {
+    const lastS = clampNumber(memory.stability, FSRS_S_MIN, FSRS_S_MAX);
+    const lastD = clampNumber(memory.difficulty, FSRS_D_MIN, FSRS_D_MAX);
+    const retrievability = calculateRetrievability(lastS, elapsedDays);
+    const safety = getFsrsStabilityAfterSuccess(
+      lastS,
+      lastD,
+      retrievability,
+      grade
+    );
+    const failure = getFsrsStabilityAfterFailure(
+      lastS,
+      lastD,
+      retrievability
+    );
+    let nextS = grade === 1 ? failure : safety;
+    if (elapsedDays === 0) {
+      nextS = getFsrsShortTermStability(lastS, grade);
+    }
+    stability = clampNumber(nextS, FSRS_S_MIN, FSRS_S_MAX);
+    difficulty = getNextFsrsDifficulty(lastD, grade);
+  }
+
+  let state;
+  if (grade === 1) {
+    state =
+      memory.state === "review" || memory.state === "relearning"
+        ? "relearning"
+        : "learning";
+  } else {
+    state = "review";
+  }
+
+  return {
+    stability,
+    difficulty,
+    state,
+    lapses: memory.lapses + (grade === 1 ? 1 : 0),
+  };
+}
 
 const HANGUL_SYLLABLE_START = 0xac00;
 const HANGUL_SYLLABLE_END = 0xd7a3;
@@ -270,6 +725,7 @@ export function calculateWordWeight(progress, wrongWeightMultiplier) {
  * @param {number} targetCount - 출제 목표 문항 수
  * @param {number} wrongWeightMultiplier - 오답 가중치 배수
  * @param {() => number} [randomFn] - 0 이상 1 미만 난수 함수
+ * @param {{ nowMs?: number, settings?: import("../models/types.js").AppSettings | null }} [options] - 현재 시각 및 SRS 설정
  * @returns {import("../models/types.js").VocabularyItem[]} 중복 없이 추출된 누적 문제 단어 목록
  * @throws {TypeError | RangeError} 후보 풀이 비어 있거나 파라미터가 잘못되었을 때 발생
  */
@@ -303,6 +759,7 @@ export function pickCumulativeItems(
 
   const nowMs =
     options && typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  const srs = resolveSrsSettings(options ? options.settings : null);
 
   const candidates = poolItems.map((item) => {
     const progress = getProgress(item.id);
@@ -310,26 +767,51 @@ export function pickCumulativeItems(
       progress && typeof progress.dueAt === "string"
         ? Date.parse(progress.dueAt)
         : NaN;
-    return {
-      item,
-      progress,
-      weight: calculateWordWeight(progress, wrongWeightMultiplier),
-      // 신규 단어(dueAt 없음)와 파싱 불가 값은 즉시 복습 대상으로 취급합니다.
-      dueMs: Number.isNaN(dueMs) ? -Infinity : dueMs,
-    };
+    const memory = resolveFsrsMemory(progress, srs);
+
+    let retrievability = 0;
+    let isDue = true;
+    if (
+      progress &&
+      memory.initialized &&
+      isValidIsoDate(memory.lastReviewAt)
+    ) {
+      const elapsedDays = calculateElapsedDays(nowMs, memory.lastReviewAt);
+      retrievability = calculateRetrievability(memory.stability, elapsedDays);
+      // 오답 직후(learning/relearning) 설정된 재출제 유예 기간이 남아 있으면 dueAt을 존중하고,
+      // 일반 review 상태는 기한 경과 또는 목표 기억률(0.90) 이하일 때 우선 출제합니다.
+      const dueByDate = !Number.isFinite(dueMs) || dueMs <= nowMs;
+      const inRetryGracePeriod =
+        (memory.state === "learning" || memory.state === "relearning") &&
+        Number.isFinite(dueMs) &&
+        dueMs > nowMs;
+      isDue = inRetryGracePeriod
+        ? false
+        : dueByDate || retrievability <= FSRS_DESIRED_RETENTION;
+    }
+
+    // 기억률이 낮을수록 최대 2배까지 출제 가중치를 높입니다. (신규/시딩 불가 단어는 R=0)
+    const retrievabilityFactor = 1 + (1 - clampNumber(retrievability, 0, 1));
+    const weight = Math.max(
+      0.0001,
+      calculateWordWeight(progress, wrongWeightMultiplier) *
+        retrievabilityFactor
+    );
+
+    return { item, progress, weight, dueMs, isDue };
   });
 
   const pickCount = Math.min(targetCount, candidates.length);
 
   /**
    * 주어진 후보들에서 가중치 비복원 샘플링으로 문항을 뽑습니다.
-   * @param {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} pool - 후보 목록
+   * @param {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number, isDue: boolean }>} pool - 후보 목록
    * @param {number} count - 뽑을 개수
-   * @returns {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} 뽑힌 후보
+   * @returns {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number, isDue: boolean }>} 뽑힌 후보
    */
   const weightedSample = (pool, count) => {
     const remaining = [...pool];
-    /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} */
+    /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number, isDue: boolean }>} */
     const picked = [];
     for (let i = 0; i < count && remaining.length > 0; i += 1) {
       let totalWeight = 0;
@@ -352,15 +834,16 @@ export function pickCumulativeItems(
     return picked;
   };
 
-  // 복습 기한이 지난 단어를 우선 출제하고, 부족하면 future 후보에서 오답 가중치 랜덤으로 보충합니다.
-  const dueCandidates = candidates.filter((c) => c.dueMs <= nowMs);
-  /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number }>} */
+  // 복습 기한 또는 기억률 기준으로 due인 단어를 우선 출제하고,
+  // 부족하면 future 후보에서 오답·기억률 가중 랜덤으로 보충합니다.
+  const dueCandidates = candidates.filter((c) => c.isDue);
+  /** @type {Array<{ item: import("../models/types.js").VocabularyItem, progress: unknown, weight: number, dueMs: number, isDue: boolean }>} */
   let selectedCandidates;
 
   if (dueCandidates.length >= pickCount) {
     selectedCandidates = weightedSample(dueCandidates, pickCount);
   } else {
-    const futureCandidates = candidates.filter((c) => c.dueMs > nowMs);
+    const futureCandidates = candidates.filter((c) => !c.isDue);
     selectedCandidates = [
       ...dueCandidates,
       ...weightedSample(futureCandidates, pickCount - dueCandidates.length),
@@ -835,24 +1318,16 @@ function normalizeProgressFields(progress) {
 }
 
 /**
- * 현재 간격보다 큰 다음 SRS 간격(일)을 반환합니다.
- * @param {number} currentIntervalDays - 현재 간격
- * @returns {number} 다음 간격
- */
-function getNextIntervalDays(currentIntervalDays) {
-  const next = SRS_INTERVAL_STEPS.find((step) => step > currentIntervalDays);
-  return next ?? SRS_INTERVAL_STEPS[SRS_INTERVAL_STEPS.length - 1];
-}
-
-/**
- * 퀴즈 답변 결과를 바탕으로 SRS 진도를 갱신한 새 WordProgress 객체를 반환합니다.
- * 정답이면 간격이 늘어나고, 졸업 기준을 충족하면 유지 복습 간격으로 전환됩니다.
- * 오답이면 간격이 초기화되고 설정된 재출제 간격 뒤에 다시 복습 대상이 됩니다.
+ * 퀴즈 답변 결과를 바탕으로 FSRS-6 진도를 갱신한 새 WordProgress 객체를 반환합니다.
+ * 오답은 Again, 정답 중 힌트 사용·유사 뜻 자가 인정은 Hard, 자력 정답은 Good으로 평가합니다.
+ * 정답이면 FSRS 계산 간격으로 다음 복습을 예약하고, 졸업 기준을 충족하면 isMastered를 true로
+ * 표시합니다. 오답이면 간격을 초기화하고 설정된 재출제 간격 뒤에 다시 복습 대상이 됩니다.
  * @param {import("../models/types.js").WordProgress | null | undefined} currentProgress - 기존 진도 (없으면 초기화)
  * @param {string} itemId - 단어 ID
  * @param {boolean} isCorrect - 정답 여부
  * @param {string} [studiedAtIso] - 학습 시각 ISO 문자열
  * @param {import("../models/types.js").AppSettings | null} [settings] - SRS 설정이 담긴 앱 설정
+ * @param {{ usedHint?: boolean, selfApproved?: boolean }} [options] - 힌트 사용/자가 인정 플래그
  * @returns {import("../models/types.js").WordProgress} 갱신된 새 WordProgress 객체
  */
 export function applyAnswerToProgress(
@@ -860,7 +1335,8 @@ export function applyAnswerToProgress(
   itemId,
   isCorrect,
   studiedAtIso = new Date().toISOString(),
-  settings = null
+  settings = null,
+  options = {}
 ) {
   if (typeof isCorrect !== "boolean") {
     throw new TypeError("isCorrect는 boolean이어야 합니다.");
@@ -872,6 +1348,13 @@ export function applyAnswerToProgress(
   const srs = resolveSrsSettings(settings);
   const studiedMs = Date.parse(studiedAtIso);
   const baseMs = Number.isNaN(studiedMs) ? Date.now() : studiedMs;
+  const usedHint = Boolean(options && options.usedHint);
+  const selfApproved = Boolean(options && options.selfApproved);
+  const grade = !isCorrect ? 1 : usedHint || selfApproved ? 2 : 3;
+
+  const memory = resolveFsrsMemory(base, srs);
+  const elapsedDays = calculateElapsedDays(baseMs, memory.lastReviewAt);
+  const updatedMemory = updateFsrsMemory(memory, grade, elapsedDays);
 
   const streak = isCorrect ? base.streak + 1 : 0;
   /** @type {number} */
@@ -882,24 +1365,26 @@ export function applyAnswerToProgress(
   if (!isCorrect) {
     isMastered = false;
     intervalDays = 0;
-  } else if (base.isMastered) {
-    intervalDays = srs.maintenanceIntervalDays;
   } else {
-    const nextInterval = getNextIntervalDays(base.intervalDays);
+    intervalDays = calculateFsrsIntervalDays(
+      updatedMemory.stability,
+      FSRS_DESIRED_RETENTION
+    );
     if (
-      nextInterval >= srs.graduationIntervalDays &&
+      !isMastered &&
+      intervalDays >= srs.graduationIntervalDays &&
       streak >= srs.graduationStreak
     ) {
       isMastered = true;
-      intervalDays = srs.maintenanceIntervalDays;
-    } else {
-      intervalDays = nextInterval;
     }
   }
 
   const dueMs = isCorrect
     ? baseMs + intervalDays * DAY_MS
     : baseMs + srs.wrongRetryIntervalDays * DAY_MS;
+  const fsrsLastReviewAt = isValidIsoDate(studiedAtIso)
+    ? studiedAtIso
+    : new Date(baseMs).toISOString();
 
   return {
     itemId: base.itemId,
@@ -912,6 +1397,11 @@ export function applyAnswerToProgress(
     intervalDays,
     dueAt: new Date(dueMs).toISOString(),
     isMastered,
+    fsrsDifficulty: updatedMemory.difficulty,
+    fsrsStability: updatedMemory.stability,
+    fsrsLapses: updatedMemory.lapses,
+    fsrsState: updatedMemory.state,
+    fsrsLastReviewAt,
   };
 }
 

@@ -651,6 +651,14 @@ export function registerUiFlowTests(runner) {
       assertEqual(finishedPayload.wrongQuestions.length, 1);
       assertEqual(finishedPayload.wrongQuestions[0].expectedEnglish, "calm");
 
+      const braveProgress = finishedPayload.updatedProgressList.find(
+        (p) => p.itemId === items[0].id
+      );
+      assertEqual(
+        braveProgress.fsrsStability,
+        1.2931,
+        "힌트 사용 후 정답은 Hard 등급으로 반영되어야 함"
+      );
       const achieveProgress = finishedPayload.updatedProgressList.find(
         (p) => p.itemId === items[2].id
       );
@@ -660,6 +668,12 @@ export function registerUiFlowTests(runner) {
         "유사 뜻 인정 시 wrongCount가 증가하지 않아야 함"
       );
       assertEqual(achieveProgress.correctCount, 1);
+      assertEqual(
+        achieveProgress.fsrsStability,
+        1.2931,
+        "유사 뜻 자가 인정은 Hard 등급으로 반영되어야 함"
+      );
+      assertEqual(achieveProgress.fsrsLapses, 0);
       assertTrue(
         host.querySelector("#result-next-stage-btn") !== null,
         "통과 시 다음 스테이지 버튼 표시"

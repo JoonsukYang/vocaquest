@@ -217,6 +217,11 @@ export function registerTypesTests(runner) {
       intervalDays: 0,
       dueAt: null,
       isMastered: false,
+      fsrsDifficulty: null,
+      fsrsStability: null,
+      fsrsLapses: 0,
+      fsrsState: "new",
+      fsrsLastReviewAt: null,
     });
 
     assertThrows(() => createWordProgress(""), TypeError);
